@@ -1,6 +1,6 @@
 {
   "source": "site/assets/package-comparison.json",
-  "sourceSha256": "1b969231732fac4cf88410077f51ec9017192a23c33e6968a43c8628ffb725d1",
+  "sourceSha256": "86840e7c47059f658998d4933604e5fcdb41e13a0f0af091d8023ba8f5e0ae77",
   "measuredAt": "2026-10-15",
   "exportedAt": "2026-10-16T00:26:36.4541663+02:00",
   "sourceRevision": "f3340d5a58d5d253c2ba331b0782b7ef7d096d8c",
@@ -229,46 +229,46 @@
     },
     "FastWildcard": {
       "mode": "Static call, reused settings",
-      "label": "FastWildcard",
+      "label": "FastWildcard (C#)",
       "package": "FastWildcard",
       "version": "3.1.0"
     },
     "WildcardMatch": {
       "mode": "Static extension call",
-      "label": "WildcardMatch",
+      "label": "WildcardMatch (C#)",
       "package": "WildcardMatch",
       "version": "1.0.7"
     },
     "DotNetGlob": {
       "mode": "Reusable parsed glob",
-      "label": "DotNet.Glob",
+      "label": "DotNet.Glob (C#)",
       "package": "DotNet.Glob",
       "version": "3.1.3"
     },
     "Krauss": {
       "source": "https://github.com/kirkjkrauss/MatchingWildcards.git",
-      "label": "Krauss",
+      "label": "Krauss (C++)",
       "mode": "Native, prepared ASCII buffers",
       "package": null,
       "version": "924b8a5b9d8104492e29448ef56e8fd872fd26b5"
     },
     "GitWildmatch": {
       "source": "https://github.com/git/git.git",
-      "label": "Git wildmatch",
+      "label": "Git wildmatch (C)",
       "mode": "Native, prepared ASCII buffers",
       "package": null,
       "version": "6de20f6092dcf9bdb1c8efe03db4b70c82b423dd"
     },
     "ZemaWildcards": {
       "source": "https://github.com/zemasoft/wildcards.git",
-      "label": "Zema wildcards",
+      "label": "Zema wildcards (C++)",
       "mode": "Native, prepared ASCII buffers",
       "package": null,
       "version": "5662507f01f5d0a4ec22f45749214276ed366d1b"
     },
     "Pcre2Jit": {
       "source": "https://github.com/PCRE2Project/pcre2.git",
-      "label": "PCRE2 JIT",
+      "label": "PCRE2 JIT (C)",
       "mode": "Native, prepared ASCII buffers",
       "package": null,
       "version": "13e1da98d8d30f54e96afa5829fe335c6115aa45"
@@ -358,5 +358,15 @@
   "fontSources": {
     "DMSans[opsz,wght].ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/dmsans/DMSans%5Bopsz%2Cwght%5D.ttf",
     "SpaceGrotesk[wght].ttf": "https://raw.githubusercontent.com/google/fonts/main/ofl/spacegrotesk/SpaceGrotesk%5Bwght%5D.ttf"
+  },
+  "languages": {
+    "TeddDirectReused": "C#",
+    "DotNetGlob": "C#",
+    "WildcardMatch": "C#",
+    "FastWildcard": "C#",
+    "Krauss": "C++",
+    "GitWildmatch": "C",
+    "ZemaWildcards": "C++",
+    "Pcre2Jit": "C"
   }
 }

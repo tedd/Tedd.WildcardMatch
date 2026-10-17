@@ -86,8 +86,14 @@ fig.text(.95, .873, "Higher is better", fontsize=9, color=muted, ha="right")
 
 managed = ["TeddDirectReused", "DotNetGlob", "WildcardMatch", "FastWildcard"]
 native = ["Krauss", "GitWildmatch", "ZemaWildcards", "Pcre2Jit"]
-names = {k: data["libraries"][k]["label"] for k in managed + native}
-names["TeddDirectReused"] = "Tedd reused"
+languages = dict.fromkeys(managed, "C#") | {
+    "Krauss": "C++", "GitWildmatch": "C", "ZemaWildcards": "C++", "Pcre2Jit": "C",
+}
+names = {}
+for library, language in languages.items():
+    label = data["libraries"][library]["label"]
+    names[library] = label if label.endswith(f" ({language})") else f"{label} ({language})"
+names["TeddDirectReused"] = "Tedd reused (C#)"
 highlighted = {"TeddDirectReused", "WildcardMatch"}
 selected = []
 summaries = []
@@ -117,7 +123,7 @@ for workload, title, y in (("Simple", "QUESTION MARKS", .520), ("MultiStar", "MU
     fig.text(.93, y+.291, f"{ratio:.2f}x", fontsize=21, weight="bold",
              fontfamily="Space Grotesk", color=green, ha="right")
     fig.text(.93, y+.267, f"vs {names[competitor['library']]} *", fontsize=9, color=muted, ha="right")
-    ax = fig.add_axes([.255, y+.043, .515, .205], facecolor=panel)
+    ax = fig.add_axes([.310, y+.043, .460, .205], facecolor=panel)
     rates = [1000 / r["meanNs"] for r in rows]
     low = [rate - 1000/(r["meanNs"]+r["errorNs"]) for rate, r in zip(rates, rows)]
     high = [1000/(r["meanNs"]-r["errorNs"]) - rate for rate, r in zip(rates, rows)]
@@ -185,7 +191,7 @@ provenance = {
     "rows": selected, "summaries": summaries, "libraries": data["libraries"],
     "nativeSources": data["nativeSources"], "priorNativeReference": data["priorNativeReference"],
     "priorNativeReferenceUsage": "Separate historical context; not used in bars, intervals, or current-run ratios.",
-    "fontSources": font_sources,
+    "fontSources": font_sources, "languages": languages,
 }
 (output/"linkedin-comparison-data.json").write_text(json.dumps(provenance, indent=2)+"\n", encoding="utf-8")
 print(json.dumps({"png":str(png),"svg":str(svg),"pixels":Image.open(png).size,"rows":len(selected),"summaries":summaries}))
