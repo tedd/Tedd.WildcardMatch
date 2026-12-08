@@ -36,4 +36,4 @@ Pushing a new version to `deploy` publishes the verified NuGet package and its a
 
 ## Package contents
 
-The package contains one assembly for each target, the README, and the LGPL-2.1 license. Symbols use the `snupkg` format. Publishing does not change the version or create commits or tags.
+The package contains one assembly for each target, the README, and the Apache-2.0 license. Symbols use the `snupkg` format. Publishing does not change the version or create commits or tags.
