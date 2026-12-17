@@ -33,6 +33,31 @@ internal static class DefaultWildcardEngine
         int length = pattern.Length;
         if (input.Length != length && !(input.Length == length + 1 && input[length] == '\n')) return false;
 #if NET10_0_OR_GREATER
+        if (Vector256.IsHardwareAccelerated && length > 16)
+        {
+            ref ushort p = ref Unsafe.As<char, ushort>(ref MemoryMarshal.GetReference(pattern));
+            ref ushort text = ref Unsafe.As<char, ushort>(ref MemoryMarshal.GetReference(input));
+            Vector256<ushort> q = Vector256.Create((ushort)'?');
+            Vector256<ushort> lf = Vector256.Create((ushort)'\n');
+            nuint last = (nuint)(length - 16);
+            nuint offset = 0;
+            while (offset < last)
+            {
+                Vector256<ushort> pv = Vector256.LoadUnsafe(ref p, offset);
+                Vector256<ushort> tv = Vector256.LoadUnsafe(ref text, offset);
+                Vector256<ushort> qm = Vector256.Equals(pv, q);
+                Vector256<ushort> bad = (tv ^ pv) & ~qm;
+                if (!singleline) bad |= Vector256.Equals(tv, lf) & qm;
+                if (!Vector256.EqualsAll(bad, Vector256<ushort>.Zero)) return false;
+                offset += 16;
+            }
+            Vector256<ushort> pLast = Vector256.LoadUnsafe(ref p, last);
+            Vector256<ushort> tLast = Vector256.LoadUnsafe(ref text, last);
+            Vector256<ushort> qLast = Vector256.Equals(pLast, q);
+            Vector256<ushort> badLast = (tLast ^ pLast) & ~qLast;
+            if (!singleline) badLast |= Vector256.Equals(tLast, lf) & qLast;
+            return Vector256.EqualsAll(badLast, Vector256<ushort>.Zero);
+        }
         if (Vector128.IsHardwareAccelerated && length >= 8 && length <= 16)
         {
             // H-037: two overlapping 8-lane loads cover widths 8..16 exactly.
