@@ -184,15 +184,26 @@ public unsafe class WildcardMatch
         if (input is null) throw new ArgumentNullException(nameof(input));
         if (_fast)
         {
-            if (_literal) return DefaultWildcardEngine.IsMatch(input.AsSpan(), _matchPattern.AsSpan(), false, true);
+            if (_literal)
+            {
+                string pattern = _matchPattern;
+                if (input.Length == pattern.Length) return string.Equals(input, pattern, StringComparison.Ordinal);
+                return input.Length == pattern.Length + 1 && input[pattern.Length] == '\n'
+                    && input.AsSpan(0, pattern.Length).SequenceEqual(pattern.AsSpan());
+            }
             if (_fixed != null) return _fixed.IsMatch(input.AsSpan());
             if (input.Length <= 32 && _packed != null) return _packed.MatchPacked(input.AsSpan());
         }
         return _stringMatch(this, input);
     }
 
-    private static bool MatchLiteralString(WildcardMatch matcher, string input) =>
-        DefaultWildcardEngine.IsMatch(input.AsSpan(), matcher._matchPattern.AsSpan(), false, true);
+    private static bool MatchLiteralString(WildcardMatch matcher, string input)
+    {
+        string pattern = matcher._matchPattern;
+        if (input.Length == pattern.Length) return string.Equals(input, pattern, StringComparison.Ordinal);
+        return input.Length == pattern.Length + 1 && input[pattern.Length] == '\n'
+            && input.AsSpan(0, pattern.Length).SequenceEqual(pattern.AsSpan());
+    }
     private static bool MatchFixedString(WildcardMatch matcher, string input) => matcher._fixed!.IsMatch(input.AsSpan());
     // Packed shapes always have a segment plan for inputs beyond the short cap.
     private static bool MatchPackedString(WildcardMatch matcher, string input) => input.Length <= 32
