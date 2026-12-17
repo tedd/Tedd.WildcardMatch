@@ -90,13 +90,12 @@ internal sealed class CompiledSegments
     {
         if (!_singleline && !_containsLf)
         {
-            // Without a literal LF, any interior LF rejects the whole match.
-            // Check once after Window succeeds so mismatches and gaps pay zero LF scans.
             if (input.Length > 0 && input[input.Length - 1] == '\n') input = input.Slice(0, input.Length - 1);
-            return Window(input, checkLf: false) && input.IndexOf('\n') < 0;
+            return _ignoreCaseAscii ? WindowIgnoreCase(input) : Window(input);
         }
-        bool checkLf = !_singleline;
-        return Window(input, checkLf) || (input.Length > 0 && input[input.Length - 1] == '\n' && Window(input.Slice(0, input.Length - 1), checkLf));
+        return _ignoreCaseAscii
+            ? (WindowIgnoreCase(input) || (input.Length > 0 && input[input.Length - 1] == '\n' && WindowIgnoreCase(input.Slice(0, input.Length - 1))))
+            : (Window(input) || (input.Length > 0 && input[input.Length - 1] == '\n' && Window(input.Slice(0, input.Length - 1))));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -104,75 +103,48 @@ internal sealed class CompiledSegments
         token == value || ((uint)((token | 32) - 'a') <= 25 && (token | 32) == (value | 32));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool Matches(ReadOnlySpan<char> input, in Segment segment, int position, bool checkLf)
+    private bool Matches(ReadOnlySpan<char> input, in Segment segment, int position)
     {
         // H-020: an all-question segment needs only a bulk LF test, not token dispatch.
-        if (segment.Anchor < 0) return !checkLf || input.Slice(position, segment.Length).IndexOf('\n') < 0;
+        if (segment.Anchor < 0) return _singleline || input.Slice(position, segment.Length).IndexOf('\n') < 0;
         if (segment.AnchorLength == segment.Length)
-        {
-#if NET10_0_OR_GREATER
-            if (_ignoreCaseAscii)
-                return Ascii.EqualsIgnoreCase(input.Slice(position, segment.Length), _pattern.AsSpan(segment.Offset, segment.Length));
-#endif
             return input.Slice(position, segment.Length).SequenceEqual(_pattern.AsSpan(segment.Offset, segment.Length));
-        }
-#if NET10_0_OR_GREATER
-        ref char pRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(_pattern.AsSpan()), (nuint)segment.Offset);
-        ref char iRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(input), (nuint)position);
-        nuint len = (nuint)segment.Length;
-        bool ic = _ignoreCaseAscii;
-        for (nuint i = 0; i < len; i++)
-        {
-            char token = Unsafe.Add(ref pRef, i), value = Unsafe.Add(ref iRef, i);
-            if (token == '?' ? checkLf && value == '\n' : (ic ? !AsciiCharEqualsIgnoreCase(token, value) : token != value)) return false;
-        }
-#else
         for (int i = 0; i < segment.Length; i++)
         {
             char token = _pattern[segment.Offset + i], value = input[position + i];
-            if (token == '?' ? checkLf && value == '\n' : (_ignoreCaseAscii ? !AsciiCharEqualsIgnoreCase(token, value) : token != value)) return false;
+            if (token == '?' ? !_singleline && value == '\n' : token != value) return false;
         }
-#endif
         return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool MatchesOutsideAnchor(ReadOnlySpan<char> input, in Segment segment, int position, bool checkLf)
+    private bool MatchesOutsideAnchor(ReadOnlySpan<char> input, in Segment segment, int position)
     {
         // IndexOf proved the complete literal anchor. Verify the surrounding
         // positions, including question marks that must reject interior LF.
-#if NET10_0_OR_GREATER
-        ref char pRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(_pattern.AsSpan()), (nuint)segment.Offset);
-        ref char iRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(input), (nuint)position);
-        bool ic = _ignoreCaseAscii;
-        nuint anchorEnd = (nuint)segment.Anchor;
-        for (nuint i = 0; i < anchorEnd; i++)
+        if (segment.QuestionsOnlyOutside)
         {
-            char token = Unsafe.Add(ref pRef, i), value = Unsafe.Add(ref iRef, i);
-            if (token == '?' ? checkLf && value == '\n' : (ic ? !AsciiCharEqualsIgnoreCase(token, value) : token != value)) return false;
+            if (_singleline) return true;
+            for (int i = 0; i < segment.Anchor; i++)
+                if (input[position + i] == '\n') return false;
+            for (int i = segment.Anchor + segment.AnchorLength; i < segment.Length; i++)
+                if (input[position + i] == '\n') return false;
+            return true;
         }
-        nuint segLen = (nuint)segment.Length;
-        for (nuint i = (nuint)(segment.Anchor + segment.AnchorLength); i < segLen; i++)
-        {
-            char token = Unsafe.Add(ref pRef, i), value = Unsafe.Add(ref iRef, i);
-            if (token == '?' ? checkLf && value == '\n' : (ic ? !AsciiCharEqualsIgnoreCase(token, value) : token != value)) return false;
-        }
-#else
         for (int i = 0; i < segment.Anchor; i++)
         {
             char token = _pattern[segment.Offset + i], value = input[position + i];
-            if (token == '?' ? checkLf && value == '\n' : (_ignoreCaseAscii ? !AsciiCharEqualsIgnoreCase(token, value) : token != value)) return false;
+            if (token == '?' ? !_singleline && value == '\n' : token != value) return false;
         }
         for (int i = segment.Anchor + segment.AnchorLength; i < segment.Length; i++)
         {
             char token = _pattern[segment.Offset + i], value = input[position + i];
-            if (token == '?' ? checkLf && value == '\n' : (_ignoreCaseAscii ? !AsciiCharEqualsIgnoreCase(token, value) : token != value)) return false;
+            if (token == '?' ? !_singleline && value == '\n' : token != value) return false;
         }
-#endif
         return true;
     }
 
-    private bool Window(ReadOnlySpan<char> input, bool checkLf)
+    private bool Window(ReadOnlySpan<char> input)
     {
         if (input.Length < _minimum) return false;
         Segment[] segments = _segments;
@@ -180,14 +152,14 @@ internal sealed class CompiledSegments
         if (!_startsStar)
         {
             ref readonly Segment prefix = ref segments[first++];
-            if (!Matches(input, in prefix, position, checkLf)) return false;
+            if (!Matches(input, in prefix, position)) return false;
             position += prefix.Length;
         }
         if (!_endsStar)
         {
             ref readonly Segment suffix = ref segments[--last];
             limit -= suffix.Length;
-            if (limit < position || !Matches(input, in suffix, limit, checkLf)) return false;
+            if (limit < position || !Matches(input, in suffix, limit)) return false;
         }
 #if NET10_0_OR_GREATER
         ref Segment segRef = ref MemoryMarshal.GetArrayDataReference(segments);
@@ -213,7 +185,7 @@ internal sealed class CompiledSegments
                     int searchLength = max - candidate + segment.AnchorLength;
                     int found;
 #if NET10_0_OR_GREATER
-                    if (!_ignoreCaseAscii && Vector128.IsHardwareAccelerated && segment.Second >= 0 && max - candidate >= 7)
+                    if (Vector128.IsHardwareAccelerated && segment.Second >= 0 && max - candidate >= 7)
                     {
                         // H-048+: 16-lane AVX2 + 8-lane SSE2 dual-anchor SIMD scan with hoisted broadcasts.
                         ref ushort text = ref Unsafe.As<char, ushort>(ref MemoryMarshal.GetReference(input));
@@ -257,25 +229,105 @@ internal sealed class CompiledSegments
                     }
                     else
 #endif
-                        found = _ignoreCaseAscii
-                            ? input.Slice(searchStart, searchLength).IndexOf(_pattern.AsSpan(segment.Offset + segment.Anchor, segment.AnchorLength), StringComparison.OrdinalIgnoreCase)
-                            : segment.AnchorLength == 1
-                                ? input.Slice(searchStart, searchLength).IndexOf(segment.AnchorChar)
-                                : input.Slice(searchStart, searchLength).IndexOf(_pattern.AsSpan(segment.Offset + segment.Anchor, segment.AnchorLength));
+                        found = segment.AnchorLength == 1
+                            ? input.Slice(searchStart, searchLength).IndexOf(segment.AnchorChar)
+                            : input.Slice(searchStart, searchLength).IndexOf(_pattern.AsSpan(segment.Offset + segment.Anchor, segment.AnchorLength));
                     if (found < 0) return false;
                     candidate += found;
                 }
-                if (checkLf && candidate > checkedUntil && input.Slice(checkedUntil, candidate - checkedUntil).IndexOf('\n') >= 0) return false;
+                if (!_singleline && candidate > checkedUntil && input.Slice(checkedUntil, candidate - checkedUntil).IndexOf('\n') >= 0) return false;
                 checkedUntil = candidate;
-                // A complete literal anchor (or questions-only outside anchor when not checking LF) is already proven by IndexOf.
-                if (segment.AnchorLength == segment.Length || (!checkLf && segment.QuestionsOnlyOutside) ||
-                    ((segment.Second < 0 || (_ignoreCaseAscii ? AsciiCharEqualsIgnoreCase(segment.SecondChar, input[candidate + segment.Second]) : input[candidate + segment.Second] == segment.SecondChar)) &&
-                     (segment.Anchor < 0 ? Matches(input, in segment, candidate, checkLf) : MatchesOutsideAnchor(input, in segment, candidate, checkLf)))) break;
+                // A complete literal anchor has already been compared by IndexOf.
+                if (segment.AnchorLength == segment.Length ||
+                    ((segment.Second < 0 || input[candidate + segment.Second] == segment.SecondChar) &&
+                     (segment.Anchor < 0 ? Matches(input, in segment, candidate) : MatchesOutsideAnchor(input, in segment, candidate)))) break;
                 if (segment.Anchor < 0) return false;
                 candidate++;
             }
             position = candidate + segment.Length;
         }
-        return !checkLf || limit <= position || input.Slice(position, limit - position).IndexOf('\n') < 0;
+        return _singleline || limit <= position || input.Slice(position, limit - position).IndexOf('\n') < 0;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool WindowIgnoreCase(ReadOnlySpan<char> input)
+    {
+        if (input.Length < _minimum) return false;
+        Segment[] segments = _segments;
+        int first = 0, last = segments.Length, position = 0, limit = input.Length;
+        if (!_startsStar)
+        {
+            ref readonly Segment prefix = ref segments[first++];
+            if (!MatchesIgnoreCase(input, in prefix, position)) return false;
+            position += prefix.Length;
+        }
+        if (!_endsStar)
+        {
+            ref readonly Segment suffix = ref segments[--last];
+            limit -= suffix.Length;
+            if (limit < position || !MatchesIgnoreCase(input, in suffix, limit)) return false;
+        }
+        for (int i = first; i < last; i++)
+        {
+            ref readonly Segment segment = ref segments[i];
+            int max = input.Length - segment.Remaining - segment.Length;
+            int candidate = position;
+            int checkedUntil = position;
+            while (true)
+            {
+                if (candidate > max) return false;
+                if (segment.Anchor >= 0)
+                {
+                    int searchStart = candidate + segment.Anchor;
+                    int searchLength = max - candidate + segment.AnchorLength;
+                    int found = input.Slice(searchStart, searchLength).IndexOf(_pattern.AsSpan(segment.Offset + segment.Anchor, segment.AnchorLength), StringComparison.OrdinalIgnoreCase);
+                    if (found < 0) return false;
+                    candidate += found;
+                }
+                if (!_singleline && candidate > checkedUntil && input.Slice(checkedUntil, candidate - checkedUntil).IndexOf('\n') >= 0) return false;
+                checkedUntil = candidate;
+                if (segment.AnchorLength == segment.Length ||
+                    ((segment.Second < 0 || AsciiCharEqualsIgnoreCase(segment.SecondChar, input[candidate + segment.Second])) &&
+                     (segment.Anchor < 0 ? MatchesIgnoreCase(input, in segment, candidate) : MatchesOutsideAnchorIgnoreCase(input, in segment, candidate)))) break;
+                if (segment.Anchor < 0) return false;
+                candidate++;
+            }
+            position = candidate + segment.Length;
+        }
+        return _singleline || limit <= position || input.Slice(position, limit - position).IndexOf('\n') < 0;
+    }
+
+    private bool MatchesIgnoreCase(ReadOnlySpan<char> input, in Segment segment, int position)
+    {
+        if (segment.Anchor < 0) return _singleline || input.Slice(position, segment.Length).IndexOf('\n') < 0;
+        if (segment.AnchorLength == segment.Length)
+        {
+#if NET10_0_OR_GREATER
+            return Ascii.EqualsIgnoreCase(input.Slice(position, segment.Length), _pattern.AsSpan(segment.Offset, segment.Length));
+#else
+            return input.Slice(position, segment.Length).Equals(_pattern.AsSpan(segment.Offset, segment.Length), StringComparison.OrdinalIgnoreCase);
+#endif
+        }
+        for (int i = 0; i < segment.Length; i++)
+        {
+            char token = _pattern[segment.Offset + i], value = input[position + i];
+            if (token == '?' ? !_singleline && value == '\n' : !AsciiCharEqualsIgnoreCase(token, value)) return false;
+        }
+        return true;
+    }
+
+    private bool MatchesOutsideAnchorIgnoreCase(ReadOnlySpan<char> input, in Segment segment, int position)
+    {
+        for (int i = 0; i < segment.Anchor; i++)
+        {
+            char token = _pattern[segment.Offset + i], value = input[position + i];
+            if (token == '?' ? !_singleline && value == '\n' : !AsciiCharEqualsIgnoreCase(token, value)) return false;
+        }
+        for (int i = segment.Anchor + segment.AnchorLength; i < segment.Length; i++)
+        {
+            char token = _pattern[segment.Offset + i], value = input[position + i];
+            if (token == '?' ? !_singleline && value == '\n' : !AsciiCharEqualsIgnoreCase(token, value)) return false;
+        }
+        return true;
     }
 }

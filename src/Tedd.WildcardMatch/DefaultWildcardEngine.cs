@@ -18,11 +18,6 @@ internal static class DefaultWildcardEngine
             return (input.Length == pattern.Length || (input.Length > 0 && input.Length - 1 == pattern.Length && input[input.Length - 1] == '\n'))
                 && input.Slice(0, pattern.Length).SequenceEqual(pattern);
         if (pattern.IndexOf('*') < 0) return Fixed(input, pattern, singleline);
-        if (!singleline && pattern.IndexOf('\n') < 0)
-        {
-            if (input.Length > 0 && input[input.Length - 1] == '\n') input = input.Slice(0, input.Length - 1);
-            return Window(input, pattern, true, prefix, suffix) && input.IndexOf('\n') < 0;
-        }
         return Window(input, pattern, singleline, prefix, suffix)
             || (input.Length > 0 && input[input.Length - 1] == '\n' && Window(input.Slice(0, input.Length - 1), pattern, singleline, prefix, suffix));
     }
@@ -145,7 +140,7 @@ internal static class DefaultWildcardEngine
             {
                 do { token++; } while (token < patternEnd && pattern[token] == '*');
                 if (token == patternEnd) return singleline || input.Slice(text, end - text).IndexOf('\n') < 0;
-                if ((end - text >= 16 || pattern.Length >= 16) && pattern[token] != '?')
+                if (pattern.Length >= 16 && pattern[token] != '?')
                 {
                     int found = FindLiteral(input, text, end, pattern, token, patternEnd);
                     if (found < 0 || (!singleline && found > text && input.Slice(text, found - text).IndexOf('\n') >= 0)) return false;
@@ -156,7 +151,7 @@ internal static class DefaultWildcardEngine
             else if (token < patternEnd && Accept(pattern[token], input[text], singleline)) { token++; text++; }
             else if (retryToken >= 0 && retryText < end && (singleline || input[retryText] != '\n'))
             {
-                if ((end - retryText >= 16 || pattern.Length >= 16) && pattern[retryToken] != '?')
+                if (pattern.Length >= 16 && pattern[retryToken] != '?')
                 {
                     int found = FindLiteral(input, retryText + 1, end, pattern, retryToken, patternEnd);
                     if (found < 0 || (!singleline && found > retryText && input.Slice(retryText, found - retryText).IndexOf('\n') >= 0)) return false;

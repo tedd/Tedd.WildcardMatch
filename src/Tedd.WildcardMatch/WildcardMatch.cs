@@ -202,13 +202,7 @@ public unsafe class WildcardMatch
         if (input is null) throw new ArgumentNullException(nameof(input));
         if (_fast)
         {
-            if (_literal)
-            {
-                string pattern = _matchPattern;
-                if (input.Length == pattern.Length) return string.Equals(input, pattern, StringComparison.Ordinal);
-                return input.Length == pattern.Length + 1 && input[pattern.Length] == '\n'
-                    && input.AsSpan(0, pattern.Length).SequenceEqual(pattern.AsSpan());
-            }
+            if (_literal) return DefaultWildcardEngine.IsMatch(input.AsSpan(), _matchPattern.AsSpan(), false, true);
             if (_fixed != null) return _fixed.IsMatch(input.AsSpan());
             if (input.Length <= 32 && _packed != null) return _packed.MatchPacked(input.AsSpan());
         }

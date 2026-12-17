@@ -84,7 +84,6 @@ internal sealed partial class ShortPattern
             ulong w1 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<char, byte>(ref Unsafe.Add(ref textRef, (nuint)(length - 4))));
             Vector128<ushort> data = Vector128.Create(w0, w1).AsUInt16();
             uint bits = Vector128.Equals(data, Vector128.Create((ushort)_packedTail)).AsByte().ExtractMostSignificantBits();
-            if (bits == 0) return false;
             int slot = (31 - BitOperations.LeadingZeroCount(bits)) >> 1;
             int tail = slot >= 4 ? slot + length - 8 : slot;
             int last = tail - _packedLength;
