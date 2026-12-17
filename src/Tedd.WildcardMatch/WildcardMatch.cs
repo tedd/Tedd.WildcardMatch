@@ -246,6 +246,9 @@ public unsafe class WildcardMatch
     public bool IsMatch(ReadOnlySpan<char> input)
     {
         if (_fast) return MatchFast(input);
+#if NET10_0_OR_GREATER
+        if (_segments != null && Ascii.IsValid(input)) return _segments.IsMatch(input);
+#endif
         return WildcardEngine.IsMatch(input, _matchPattern.AsSpan(), _options, _caseBehavior, _literal, _timeout,
             Wildcard, _prefix, _suffix, _leadingQuestions);
     }
@@ -253,12 +256,19 @@ public unsafe class WildcardMatch
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool MatchFast(ReadOnlySpan<char> input)
     {
-        bool singleline = (_options & WildcardOptions.Singleline) != 0;
-        if (_literal) return DefaultWildcardEngine.IsMatch(input, _matchPattern.AsSpan(), singleline, true);
+        if (_literal)
+        {
+            ReadOnlySpan<char> pattern = _matchPattern.AsSpan();
+            if (input.Length == pattern.Length) return input.SequenceEqual(pattern);
+            return input.Length == pattern.Length + 1 && input[pattern.Length] == '\n' && input.Slice(0, pattern.Length).SequenceEqual(pattern);
+        }
         if (_fixed != null) return _fixed.IsMatch(input);
-        // H-057: bound per-character bitmap work; long text uses literal search.
-        if (_short != null && input.Length <= 32) return _short.IsMatch(input);
-        if (_segments != null && input.Length > 32) return _segments.IsMatch(input);
-        return DefaultWildcardEngine.IsMatch(input, _matchPattern.AsSpan(), singleline, false, _prefix, _suffix);
+        if (input.Length <= 32)
+        {
+            if (_packed != null) return _packed.MatchPacked(input);
+            if (_short != null) return _short.IsMatch(input);
+        }
+        if (_segments != null) return _segments.IsMatch(input);
+        return DefaultWildcardEngine.IsMatch(input, _matchPattern.AsSpan(), (_options & WildcardOptions.Singleline) != 0, false, _prefix, _suffix);
     }
 }
