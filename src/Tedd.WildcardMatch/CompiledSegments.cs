@@ -161,20 +161,39 @@ internal sealed class CompiledSegments
 #if NET10_0_OR_GREATER
                     if (Vector128.IsHardwareAccelerated && segment.Second >= 0 && max - candidate >= 7)
                     {
-                        // H-048: eight candidate starts, two literal anchors per SIMD mask.
-                        // next <= max-7 and anchor < Length prove every load is in input.
-                        // ushort extraction yields eight bits; guard before trailing-zero count.
+                        // H-048+: 16-lane AVX2 + 8-lane SSE2 dual-anchor SIMD scan with hoisted broadcasts.
                         ref ushort text = ref Unsafe.As<char, ushort>(ref MemoryMarshal.GetReference(input));
+                        ushort anchorChar = _pattern[segment.Offset + segment.Anchor];
+                        ushort secondChar = _pattern[segment.Offset + segment.Second];
                         int next = candidate;
                         found = -1;
-                        while (max - next >= 7)
+                        if (Vector256.IsHardwareAccelerated && max - next >= 15)
                         {
-                            Vector128<ushort> a = Vector128.LoadUnsafe(ref text, (nuint)(next + segment.Anchor));
-                            Vector128<ushort> b = Vector128.LoadUnsafe(ref text, (nuint)(next + segment.Second));
-                            uint bits = (Vector128.Equals(a, Vector128.Create((ushort)_pattern[segment.Offset + segment.Anchor]))
-                                & Vector128.Equals(b, Vector128.Create((ushort)_pattern[segment.Offset + segment.Second]))).ExtractMostSignificantBits();
-                            if (bits != 0) { found = next - candidate + BitOperations.TrailingZeroCount(bits); break; }
-                            next += 8;
+                            Vector256<ushort> va256 = Vector256.Create(anchorChar);
+                            Vector256<ushort> vb256 = Vector256.Create(secondChar);
+                            int anchorOff = segment.Anchor, secondOff = segment.Second;
+                            while (max - next >= 15)
+                            {
+                                Vector256<ushort> a = Vector256.LoadUnsafe(ref text, (nuint)(next + anchorOff));
+                                Vector256<ushort> b = Vector256.LoadUnsafe(ref text, (nuint)(next + secondOff));
+                                uint bits = (Vector256.Equals(a, va256) & Vector256.Equals(b, vb256)).ExtractMostSignificantBits();
+                                if (bits != 0) { found = next - candidate + BitOperations.TrailingZeroCount(bits); break; }
+                                next += 16;
+                            }
+                        }
+                        if (found < 0 && max - next >= 7)
+                        {
+                            Vector128<ushort> va128 = Vector128.Create(anchorChar);
+                            Vector128<ushort> vb128 = Vector128.Create(secondChar);
+                            int anchorOff = segment.Anchor, secondOff = segment.Second;
+                            while (max - next >= 7)
+                            {
+                                Vector128<ushort> a = Vector128.LoadUnsafe(ref text, (nuint)(next + anchorOff));
+                                Vector128<ushort> b = Vector128.LoadUnsafe(ref text, (nuint)(next + secondOff));
+                                uint bits = (Vector128.Equals(a, va128) & Vector128.Equals(b, vb128)).ExtractMostSignificantBits();
+                                if (bits != 0) { found = next - candidate + BitOperations.TrailingZeroCount(bits); break; }
+                                next += 8;
+                            }
                         }
                         if (found < 0)
                         {
