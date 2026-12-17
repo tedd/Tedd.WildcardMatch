@@ -177,13 +177,17 @@ public unsafe class WildcardMatch
             if (!hasStar)
                 _fixed = FixedPattern.CreateKnown(_matchPattern, singleline, ignoreCaseAscii: true);
             else
+            {
+                _short = ShortPattern.Create(_matchPattern, singleline, knownHasStar: true, ignoreCaseAscii: true);
                 _segments = CompiledSegments.Create(_matchPattern, singleline, ignoreCaseAscii: true, knownHasStar: true);
+            }
         }
 #else
         bool asciiIgnoreCaseLiteral = false;
 #endif
         _stringMatch = !_fast ? (asciiIgnoreCaseLiteral ? &MatchAsciiIgnoreCaseLiteralString
             : _fixed != null ? &MatchAsciiIgnoreCaseFixedString
+            : _short != null ? &MatchAsciiIgnoreCaseShortString
             : _segments != null ? &MatchAsciiIgnoreCaseSegmentsString : &MatchSlowString)
             : _literal ? &MatchLiteralString
             : _fixed != null ? &MatchFixedString
@@ -252,6 +256,14 @@ public unsafe class WildcardMatch
         return Ascii.IsValid(span) ? false : MatchSlowString(matcher, input);
     }
 
+    private static bool MatchAsciiIgnoreCaseShortString(WildcardMatch matcher, string input)
+    {
+        ReadOnlySpan<char> span = input.AsSpan();
+        if (!Ascii.IsValid(span)) return MatchSlowString(matcher, input);
+        if (input.Length <= 32) return matcher._short!.IsMatch(span);
+        return matcher._segments != null ? matcher._segments.IsMatch(span) : MatchSlowString(matcher, input);
+    }
+
     private static bool MatchAsciiIgnoreCaseSegmentsString(WildcardMatch matcher, string input)
     {
         ReadOnlySpan<char> span = input.AsSpan();
@@ -260,6 +272,7 @@ public unsafe class WildcardMatch
 #else
     private static bool MatchAsciiIgnoreCaseLiteralString(WildcardMatch matcher, string input) => MatchSlowString(matcher, input);
     private static bool MatchAsciiIgnoreCaseFixedString(WildcardMatch matcher, string input) => MatchSlowString(matcher, input);
+    private static bool MatchAsciiIgnoreCaseShortString(WildcardMatch matcher, string input) => MatchSlowString(matcher, input);
     private static bool MatchAsciiIgnoreCaseSegmentsString(WildcardMatch matcher, string input) => MatchSlowString(matcher, input);
 #endif
 
@@ -274,7 +287,11 @@ public unsafe class WildcardMatch
             if (_fixed.IsMatch(input)) return true;
             if (Ascii.IsValid(input)) return false;
         }
-        else if (_segments != null && Ascii.IsValid(input)) return _segments.IsMatch(input);
+        else if ((_short != null || _segments != null) && Ascii.IsValid(input))
+        {
+            if (_short != null && input.Length <= 32) return _short.IsMatch(input);
+            if (_segments != null) return _segments.IsMatch(input);
+        }
 #endif
         return WildcardEngine.IsMatch(input, _matchPattern.AsSpan(), _options, _caseBehavior, _literal, _timeout,
             Wildcard, _prefix, _suffix, _leadingQuestions);

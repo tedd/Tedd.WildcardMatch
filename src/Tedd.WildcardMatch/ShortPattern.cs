@@ -11,6 +11,7 @@ internal sealed partial class ShortPattern
     private readonly Entry[] _literals;
     private readonly ulong[]? _asciiMasks;
     private readonly ulong _stars, _questions, _accept;
+    private readonly int _minimum;
     private readonly bool _singleline, _containsLf;
     private readonly struct Entry
     {
@@ -18,19 +19,22 @@ internal sealed partial class ShortPattern
         internal readonly ulong Mask;
         internal Entry(char code, ulong mask) { Code = code; Mask = mask; }
     }
-    private ShortPattern(Entry[] literals, ulong[]? asciiMasks, ulong stars, ulong questions, ulong accept, bool singleline, bool containsLf)
-    { _literals = literals; _asciiMasks = asciiMasks; _stars = stars; _questions = questions; _accept = accept; _singleline = singleline; _containsLf = containsLf; }
+    private ShortPattern(Entry[] literals, ulong[]? asciiMasks, ulong stars, ulong questions, ulong accept, int minimum, bool singleline, bool containsLf)
+    { _literals = literals; _asciiMasks = asciiMasks; _stars = stars; _questions = questions; _accept = accept; _minimum = minimum; _singleline = singleline; _containsLf = containsLf; }
 
-    internal static ShortPattern? Create(string pattern, bool singleline, bool knownHasStar = false)
+    internal static ShortPattern? Create(string pattern, bool singleline, bool knownHasStar = false, bool ignoreCaseAscii = false)
     {
         if (pattern.Length > 63 || (!knownHasStar && pattern.IndexOf('*') < 0)) return null;
-        var packed = CreatePacked(pattern, singleline);
-        if (packed != null) return packed;
+        if (!ignoreCaseAscii)
+        {
+            var packed = CreatePacked(pattern, singleline);
+            if (packed != null) return packed;
+        }
         // H-055: bounded initialized scratch and collision-free low-bit buckets.
         // Exact Code verification handles arbitrary UTF-16, including NUL collisions.
         Span<char> codes = stackalloc char[63];
         Span<ulong> masks = stackalloc ulong[63];
-        int count = 0, tokenIndex = 0;
+        int count = 0, tokenIndex = 0, minimum = 0;
         ulong stars = 0, questions = 0;
         bool previousStar = false, containsLf = false;
         bool allAscii = true;
@@ -41,9 +45,10 @@ internal sealed partial class ShortPattern
             previousStar = token == '*';
             ulong bit = 1UL << tokenIndex++;
             if (token == '*') stars |= bit;
-            else if (token == '?') questions |= bit;
+            else if (token == '?') { questions |= bit; minimum++; }
             else
             {
+                minimum++;
                 if (token >= 128) allAscii = false;
                 int index = 0;
                 while (index < count && codes[index] != token) index++;
@@ -55,9 +60,17 @@ internal sealed partial class ShortPattern
         {
             var ascii = new ulong[128];
             if (questions != 0) Array.Fill(ascii, questions);
-            for (int i = 0; i < count; i++) ascii[codes[i]] |= masks[i];
-            return new ShortPattern(Array.Empty<Entry>(), ascii, stars, questions, 1UL << tokenIndex, singleline, containsLf);
+            for (int i = 0; i < count; i++)
+            {
+                char c = codes[i];
+                ulong m = masks[i];
+                ascii[c] |= m;
+                if (ignoreCaseAscii && (uint)((c | 32) - 'a') <= 25)
+                    ascii[c ^ 32] |= m;
+            }
+            return new ShortPattern(Array.Empty<Entry>(), ascii, stars, questions, 1UL << tokenIndex, minimum, singleline, containsLf);
         }
+        if (ignoreCaseAscii) return null;
         int size = 1;
         while (size <= 64)
         {
@@ -71,13 +84,14 @@ internal sealed partial class ShortPattern
         if (size > 64) return null;
         var entries = new Entry[size];
         for (int i = 0; i < count; i++) entries[codes[i] & (size - 1)] = new Entry(codes[i], masks[i]);
-        return new ShortPattern(entries, null, stars, questions, 1UL << tokenIndex, singleline, containsLf);
+        return new ShortPattern(entries, null, stars, questions, 1UL << tokenIndex, minimum, singleline, containsLf);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool IsMatch(ReadOnlySpan<char> input)
     {
         if (_packedLength != 0) return MatchPacked(input);
+        if (input.Length < _minimum) return false;
         if (!_singleline && !_containsLf)
         {
             // Without a literal LF, interior LF can only be consumed by a
