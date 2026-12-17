@@ -10,7 +10,7 @@ namespace Tedd;
 internal sealed class FixedPattern
 {
     private readonly string _pattern;
-    private readonly bool _singleline;
+    private readonly bool _singleline, _ignoreCaseAscii;
     private readonly int _leadingQuestions;
 #if NET10_0_OR_GREATER
     private const ulong Lf4 = 0x000A_000A_000A_000AUL;
@@ -27,10 +27,15 @@ internal sealed class FixedPattern
     }
 #endif
 
-    private FixedPattern(string pattern, bool singleline)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ushort GetLaneMask(char c, bool ignoreCaseAscii) =>
+        c == '?' ? (ushort)0 : (ignoreCaseAscii && (uint)((c | 32) - 'a') <= 25) ? (ushort)0xFFDF : ushort.MaxValue;
+
+    private FixedPattern(string pattern, bool singleline, bool ignoreCaseAscii = false)
     {
         _pattern = pattern;
         _singleline = singleline;
+        _ignoreCaseAscii = ignoreCaseAscii;
         if (pattern.Length >= 32 && pattern[0] == '?' && pattern[1] == '?')
         {
             int run = 2;
@@ -49,14 +54,14 @@ internal sealed class FixedPattern
             for (int block = 0; block < count; block++)
             {
                 int offset = Math.Min(block * 16, pattern.Length - 16);
-                for (int lane = 0; lane < 16; lane++) mask[lane] = pattern[offset + lane] == '?' ? (ushort)0 : ushort.MaxValue;
+                for (int lane = 0; lane < 16; lane++) mask[lane] = GetLaneMask(pattern[offset + lane], ignoreCaseAscii);
                 _blocks[block] = new Block(Vector256.LoadUnsafe(ref p, (nuint)offset), Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(mask)));
             }
         }
         if (Vector128.IsHardwareAccelerated && pattern.Length >= 8 && pattern.Length <= 16)
         {
             Span<ushort> mask = stackalloc ushort[pattern.Length];
-            for (int i = 0; i < mask.Length; i++) mask[i] = pattern[i] == '?' ? (ushort)0 : ushort.MaxValue;
+            for (int i = 0; i < mask.Length; i++) mask[i] = GetLaneMask(pattern[i], ignoreCaseAscii);
             ref ushort p = ref Unsafe.As<char, ushort>(ref MemoryMarshal.GetReference(pattern.AsSpan()));
             _pattern0 = Vector128.LoadUnsafe(ref p);
             _pattern1 = Vector128.LoadUnsafe(ref p, (nuint)(pattern.Length - 8));
@@ -72,10 +77,12 @@ internal sealed class FixedPattern
             for (int i = 0; i < 4; i++)
             {
                 int shift = i * 16;
-                if (pattern[i] == '?') q0 |= 0x8000UL << shift;
-                else m0 |= 0xFFFFUL << shift;
-                if (pattern[pattern.Length - 4 + i] == '?') q1 |= 0x8000UL << shift;
-                else m1 |= 0xFFFFUL << shift;
+                char c0 = pattern[i];
+                if (c0 == '?') q0 |= 0x8000UL << shift;
+                else m0 |= (ulong)GetLaneMask(c0, ignoreCaseAscii) << shift;
+                char c1 = pattern[pattern.Length - 4 + i];
+                if (c1 == '?') q1 |= 0x8000UL << shift;
+                else m1 |= (ulong)GetLaneMask(c1, ignoreCaseAscii) << shift;
             }
             _swarMask0 = m0; _swarMask1 = m1; _swarQHigh0 = q0; _swarQHigh1 = q1;
         }
@@ -88,17 +95,20 @@ internal sealed class FixedPattern
             for (int i = 0; i < 2; i++)
             {
                 int shift = i * 16;
-                if (pattern[i] == '?') q0 |= 0x8000U << shift;
-                else m0 |= 0xFFFFU << shift;
-                if (pattern[pattern.Length - 2 + i] == '?') q1 |= 0x8000U << shift;
-                else m1 |= 0xFFFFU << shift;
+                char c0 = pattern[i];
+                if (c0 == '?') q0 |= 0x8000U << shift;
+                else m0 |= (uint)GetLaneMask(c0, ignoreCaseAscii) << shift;
+                char c1 = pattern[pattern.Length - 2 + i];
+                if (c1 == '?') q1 |= 0x8000U << shift;
+                else m1 |= (uint)GetLaneMask(c1, ignoreCaseAscii) << shift;
             }
             _swarMask0 = m0; _swarMask1 = m1; _swarQHigh0 = q0; _swarQHigh1 = q1;
         }
 #endif
     }
 
-    internal static FixedPattern CreateKnown(string pattern, bool singleline) => new FixedPattern(pattern, singleline);
+    internal static FixedPattern CreateKnown(string pattern, bool singleline, bool ignoreCaseAscii = false) =>
+        new FixedPattern(pattern, singleline, ignoreCaseAscii);
 
     internal static FixedPattern? Create(string pattern, bool singleline) =>
         pattern.IndexOf('*') < 0 && pattern.IndexOf('?') >= 0 ? new FixedPattern(pattern, singleline) : null;
@@ -181,7 +191,12 @@ internal sealed class FixedPattern
         for (int i = _leadingQuestions; i < length; i++)
         {
             char token = _pattern[i];
-            if (token == '?' ? !_singleline && input[i] == '\n' : token != input[i]) return false;
+            if (token == '?')
+            {
+                if (!_singleline && input[i] == '\n') return false;
+            }
+            else if (token != input[i] && (!_ignoreCaseAscii || (uint)((token | 32) - 'a') > 25 || (token | 32) != (input[i] | 32)))
+                return false;
         }
         return true;
     }
