@@ -95,6 +95,20 @@ internal static partial class WildcardEngine
         return offset < 0 ? -1 : start + offset;
     }
 
+#if NET10_0_OR_GREATER
+    private static int FindAsciiLiteralIgnoreCase(ReadOnlySpan<char> input, int start, int end, ReadOnlySpan<char> pattern, int token, int patternEnd, scoped ref SpanMatchClock clock)
+    {
+        int next = token + 1;
+        while (next < patternEnd && pattern[next] != '*' && pattern[next] != '?') { next++; clock.Check(); }
+        int length = next - token;
+        ReadOnlySpan<char> needle = pattern.Slice(token, length);
+        ReadOnlySpan<char> haystack = input.Slice(start, end - start);
+        if (!Ascii.IsValid(needle) || !Ascii.IsValid(haystack)) return -2;
+        int offset = haystack.IndexOf(needle, StringComparison.OrdinalIgnoreCase);
+        return offset < 0 ? -1 : start + offset;
+    }
+#endif
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static bool MatchWindow(ReadOnlySpan<char> input, int end, ReadOnlySpan<char> pattern, bool singleline,
         int behavior, scoped ref SpanMatchClock clock, int preparedPrefix, int preparedSuffix, int preparedQuestions)
@@ -159,11 +173,26 @@ internal static partial class WildcardEngine
                 do { token++; clock.Check(); } while (token < patternEnd && pattern[token] == '*');
                 if (token == patternEnd)
                     return singleline || input.Slice(text, end - text).IndexOf('\n') < 0;
-                if (behavior == 0 && pattern.Length >= 16 && pattern[token] != '?')
+                if ((end - text >= 16 || pattern.Length >= 16) && pattern[token] != '?')
                 {
-                    int found = FindLiteral(input, text, end, pattern, token, patternEnd, ref clock);
-                    if (found < 0 || (!singleline && input.Slice(text, found - text).IndexOf('\n') >= 0)) return false;
-                    text = found;
+                    if (behavior == 0)
+                    {
+                        int found = FindLiteral(input, text, end, pattern, token, patternEnd, ref clock);
+                        if (found < 0 || (!singleline && found > text && input.Slice(text, found - text).IndexOf('\n') >= 0)) return false;
+                        text = found;
+                    }
+#if NET10_0_OR_GREATER
+                    else if (behavior != 3 && !clock.HasBudget)
+                    {
+                        int found = FindAsciiLiteralIgnoreCase(input, text, end, pattern, token, patternEnd, ref clock);
+                        if (found == -1) return false;
+                        if (found >= 0)
+                        {
+                            if (!singleline && found > text && input.Slice(text, found - text).IndexOf('\n') >= 0) return false;
+                            text = found;
+                        }
+                    }
+#endif
                 }
                 retryToken = token;
                 retryText = text;
@@ -177,12 +206,30 @@ internal static partial class WildcardEngine
             {
                 // Earliest feasible placement of a segment leaves maximal room for
                 // later segments. Only the latest star needs retry state.
-                if (behavior == 0 && pattern.Length >= 16 && pattern[retryToken] != '?')
+                if ((end - retryText >= 16 || pattern.Length >= 16) && pattern[retryToken] != '?')
                 {
-                    int found = FindLiteral(input, retryText + 1, end, pattern, retryToken, patternEnd, ref clock);
-                    if (found < 0 || (!singleline && input.Slice(retryText, found - retryText).IndexOf('\n') >= 0)) return false;
-                    retryText = found;
-                    text = found;
+                    if (behavior == 0)
+                    {
+                        int found = FindLiteral(input, retryText + 1, end, pattern, retryToken, patternEnd, ref clock);
+                        if (found < 0 || (!singleline && found > retryText && input.Slice(retryText, found - retryText).IndexOf('\n') >= 0)) return false;
+                        retryText = found;
+                        text = found;
+                    }
+#if NET10_0_OR_GREATER
+                    else if (behavior != 3 && !clock.HasBudget)
+                    {
+                        int found = FindAsciiLiteralIgnoreCase(input, retryText + 1, end, pattern, retryToken, patternEnd, ref clock);
+                        if (found == -1) return false;
+                        if (found >= 0)
+                        {
+                            if (!singleline && found > retryText && input.Slice(retryText, found - retryText).IndexOf('\n') >= 0) return false;
+                            retryText = found;
+                            text = found;
+                        }
+                        else text = ++retryText;
+                    }
+#endif
+                    else text = ++retryText;
                 }
                 else text = ++retryText;
                 token = retryToken;
