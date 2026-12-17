@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Numerics;
+using System.Text;
 #endif
 namespace Tedd;
 
@@ -12,7 +13,7 @@ internal sealed class CompiledSegments
 {
     private readonly string _pattern;
     private readonly Segment[] _segments;
-    private readonly bool _singleline, _startsStar, _endsStar, _containsLf;
+    private readonly bool _singleline, _startsStar, _endsStar, _containsLf, _ignoreCaseAscii;
     private readonly int _minimum;
     private readonly struct Segment
     {
@@ -23,9 +24,9 @@ internal sealed class CompiledSegments
         { Second = second; Offset = offset; Length = length; Anchor = anchor; AnchorLength = anchorLength; Remaining = remaining; AnchorChar = anchorChar; SecondChar = secondChar; QuestionsOnlyOutside = questionsOnlyOutside; }
     }
 
-    private CompiledSegments(string pattern, bool singleline)
+    private CompiledSegments(string pattern, bool singleline, bool ignoreCaseAscii = false)
     {
-        _pattern = pattern; _singleline = singleline;
+        _pattern = pattern; _singleline = singleline; _ignoreCaseAscii = ignoreCaseAscii;
         _startsStar = pattern[0] == '*'; _endsStar = pattern[pattern.Length - 1] == '*';
         _containsLf = pattern.IndexOf('\n') >= 0;
         // H-056: two passes allocate exactly the descriptors needed, without a List.
@@ -75,10 +76,10 @@ internal sealed class CompiledSegments
         }
     }
 
-    internal static CompiledSegments? Create(string pattern, bool singleline) =>
+    internal static CompiledSegments? Create(string pattern, bool singleline, bool ignoreCaseAscii = false) =>
         pattern.Length <= 8192 && !(pattern.Length >= 32 && pattern[0] == '?' && pattern[1] == '?')
             && pattern.IndexOf('*') >= 0 && CountSegments(pattern) <= 64
-            ? new CompiledSegments(pattern, singleline) : null;
+            ? new CompiledSegments(pattern, singleline, ignoreCaseAscii) : null;
 
     private static int CountSegments(string pattern)
     {
@@ -107,16 +108,26 @@ internal sealed class CompiledSegments
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool AsciiCharEqualsIgnoreCase(char token, char value) =>
+        token == value || ((uint)((token | 32) - 'a') <= 25 && (token | 32) == (value | 32));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool Matches(ReadOnlySpan<char> input, in Segment segment, int position, bool checkLf)
     {
         // H-020: an all-question segment needs only a bulk LF test, not token dispatch.
         if (segment.Anchor < 0) return !checkLf || input.Slice(position, segment.Length).IndexOf('\n') < 0;
         if (segment.AnchorLength == segment.Length)
+        {
+#if NET10_0_OR_GREATER
+            if (_ignoreCaseAscii)
+                return Ascii.EqualsIgnoreCase(input.Slice(position, segment.Length), _pattern.AsSpan(segment.Offset, segment.Length));
+#endif
             return input.Slice(position, segment.Length).SequenceEqual(_pattern.AsSpan(segment.Offset, segment.Length));
+        }
         for (int i = 0; i < segment.Length; i++)
         {
             char token = _pattern[segment.Offset + i], value = input[position + i];
-            if (token == '?' ? checkLf && value == '\n' : token != value) return false;
+            if (token == '?' ? checkLf && value == '\n' : (_ignoreCaseAscii ? !AsciiCharEqualsIgnoreCase(token, value) : token != value)) return false;
         }
         return true;
     }
@@ -129,12 +140,12 @@ internal sealed class CompiledSegments
         for (int i = 0; i < segment.Anchor; i++)
         {
             char token = _pattern[segment.Offset + i], value = input[position + i];
-            if (token == '?' ? checkLf && value == '\n' : token != value) return false;
+            if (token == '?' ? checkLf && value == '\n' : (_ignoreCaseAscii ? !AsciiCharEqualsIgnoreCase(token, value) : token != value)) return false;
         }
         for (int i = segment.Anchor + segment.AnchorLength; i < segment.Length; i++)
         {
             char token = _pattern[segment.Offset + i], value = input[position + i];
-            if (token == '?' ? checkLf && value == '\n' : token != value) return false;
+            if (token == '?' ? checkLf && value == '\n' : (_ignoreCaseAscii ? !AsciiCharEqualsIgnoreCase(token, value) : token != value)) return false;
         }
         return true;
     }
@@ -172,7 +183,7 @@ internal sealed class CompiledSegments
                     int searchLength = max - candidate + segment.AnchorLength;
                     int found;
 #if NET10_0_OR_GREATER
-                    if (Vector128.IsHardwareAccelerated && segment.Second >= 0 && max - candidate >= 7)
+                    if (!_ignoreCaseAscii && Vector128.IsHardwareAccelerated && segment.Second >= 0 && max - candidate >= 7)
                     {
                         // H-048+: 16-lane AVX2 + 8-lane SSE2 dual-anchor SIMD scan with hoisted broadcasts.
                         ref ushort text = ref Unsafe.As<char, ushort>(ref MemoryMarshal.GetReference(input));
@@ -216,9 +227,11 @@ internal sealed class CompiledSegments
                     }
                     else
 #endif
-                        found = segment.AnchorLength == 1
-                            ? input.Slice(searchStart, searchLength).IndexOf(segment.AnchorChar)
-                            : input.Slice(searchStart, searchLength).IndexOf(_pattern.AsSpan(segment.Offset + segment.Anchor, segment.AnchorLength));
+                        found = _ignoreCaseAscii
+                            ? input.Slice(searchStart, searchLength).IndexOf(_pattern.AsSpan(segment.Offset + segment.Anchor, segment.AnchorLength), StringComparison.OrdinalIgnoreCase)
+                            : segment.AnchorLength == 1
+                                ? input.Slice(searchStart, searchLength).IndexOf(segment.AnchorChar)
+                                : input.Slice(searchStart, searchLength).IndexOf(_pattern.AsSpan(segment.Offset + segment.Anchor, segment.AnchorLength));
                     if (found < 0) return false;
                     candidate += found;
                 }
@@ -226,7 +239,7 @@ internal sealed class CompiledSegments
                 checkedUntil = candidate;
                 // A complete literal anchor (or questions-only outside anchor when not checking LF) is already proven by IndexOf.
                 if (segment.AnchorLength == segment.Length || (!checkLf && segment.QuestionsOnlyOutside) ||
-                    ((segment.Second < 0 || input[candidate + segment.Second] == segment.SecondChar) &&
+                    ((segment.Second < 0 || (_ignoreCaseAscii ? AsciiCharEqualsIgnoreCase(segment.SecondChar, input[candidate + segment.Second]) : input[candidate + segment.Second] == segment.SecondChar)) &&
                      (segment.Anchor < 0 ? Matches(input, in segment, candidate, checkLf) : MatchesOutsideAnchor(input, in segment, candidate, checkLf)))) break;
                 if (segment.Anchor < 0) return false;
                 candidate++;

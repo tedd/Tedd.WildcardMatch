@@ -160,13 +160,17 @@ public unsafe class WildcardMatch
         // Bind the fallback once; common direct paths remain visible to callers
         // that inline IsMatch, without inlining the full option engine.
 #if NET10_0_OR_GREATER
-        bool asciiIgnoreCaseLiteral = _literal && (_caseBehavior == 1 || _caseBehavior == 2)
+        bool asciiIgnoreCase = (_caseBehavior == 1 || _caseBehavior == 2)
             && timeout == WildcardEngine.InfiniteTimeout && ((int)options & 0x802) == 0
             && Ascii.IsValid(_matchPattern.AsSpan());
+        bool asciiIgnoreCaseLiteral = asciiIgnoreCase && _literal;
+        if (asciiIgnoreCase && !_literal)
+            _segments = CompiledSegments.Create(_matchPattern, (options & WildcardOptions.Singleline) != 0, ignoreCaseAscii: true);
 #else
         bool asciiIgnoreCaseLiteral = false;
 #endif
-        _stringMatch = !_fast ? (asciiIgnoreCaseLiteral ? &MatchAsciiIgnoreCaseLiteralString : &MatchSlowString)
+        _stringMatch = !_fast ? (asciiIgnoreCaseLiteral ? &MatchAsciiIgnoreCaseLiteralString
+            : _segments != null ? &MatchAsciiIgnoreCaseSegmentsString : &MatchSlowString)
             : _literal ? &MatchLiteralString
             : _fixed != null ? &MatchFixedString
             : _short != null ? (_short.IsPacked ? &MatchPackedString : &MatchShortString)
@@ -215,8 +219,15 @@ public unsafe class WildcardMatch
         if (Ascii.IsValid(inputSpan)) return false;
         return MatchSlowString(matcher, input);
     }
+
+    private static bool MatchAsciiIgnoreCaseSegmentsString(WildcardMatch matcher, string input)
+    {
+        ReadOnlySpan<char> span = input.AsSpan();
+        return Ascii.IsValid(span) ? matcher._segments!.IsMatch(span) : MatchSlowString(matcher, input);
+    }
 #else
     private static bool MatchAsciiIgnoreCaseLiteralString(WildcardMatch matcher, string input) => MatchSlowString(matcher, input);
+    private static bool MatchAsciiIgnoreCaseSegmentsString(WildcardMatch matcher, string input) => MatchSlowString(matcher, input);
 #endif
 
     /// <summary>Matches a borrowed input slice without copying or retaining it.</summary>
