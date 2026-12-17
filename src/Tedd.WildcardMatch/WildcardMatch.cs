@@ -128,22 +128,29 @@ public unsafe class WildcardMatch
         _timeout = timeout;
         _caseBehavior = WildcardEngine.GetCaseBehavior(options);
         _matchPattern = WildcardEngine.GetMatchingPattern(wildcard, options);
-        _literal = WildcardEngine.IsLiteral(_matchPattern);
+        int firstWild = _matchPattern.AsSpan().IndexOfAny('*', '?');
+        _literal = firstWild < 0;
         _fast = _caseBehavior == 0 && timeout == WildcardEngine.InfiniteTimeout && ((int)options & 0x802) == 0;
+        bool hasStar = false;
         // H-035/H-054/H-055/H-057: immutable pattern plans; never cache inputs.
-        if (_fast && !_literal)
+        if (!_literal)
         {
-            bool singleline = (options & WildcardOptions.Singleline) != 0;
-            _fixed = FixedPattern.Create(_matchPattern, singleline);
-            if (_fixed == null)
+            hasStar = _matchPattern[firstWild] == '*' || _matchPattern.AsSpan(firstWild + 1).IndexOf('*') >= 0;
+            if (_fast)
             {
-                _short = ShortPattern.Create(_matchPattern, singleline);
-                _segments = CompiledSegments.Create(_matchPattern, singleline);
+                bool singleline = (options & WildcardOptions.Singleline) != 0;
+                if (!hasStar)
+                    _fixed = FixedPattern.CreateKnown(_matchPattern, singleline);
+                else
+                {
+                    _short = ShortPattern.Create(_matchPattern, singleline, knownHasStar: true);
+                    _segments = CompiledSegments.Create(_matchPattern, singleline, knownHasStar: true);
+                }
             }
         }
         // H-020: the normalized pattern is immutable; prepare the question run
         // once so reusable matches pay only the input bounds/newline check.
-        if (_matchPattern.Length >= 32 && _matchPattern[0] == '?' && _matchPattern[1] == '?')
+        if (!_literal && _matchPattern.Length >= 32 && _matchPattern[0] == '?' && _matchPattern[1] == '?')
         {
             int length = 2;
             while (length < _matchPattern.Length && _matchPattern[length] == '?') length++;
@@ -153,7 +160,7 @@ public unsafe class WildcardMatch
         // Static calls compute them locally. See Research/2026-10-02 wildcard-engine-1.
         if (!_literal && _caseBehavior == 0 && _matchPattern.Length >= 32 && ((int)options & 0x802) == 0)
         {
-            _prefix = WildcardEngine.GetPrefix(_matchPattern);
+            _prefix = firstWild;
             _suffix = WildcardEngine.GetSuffix(_matchPattern);
         }
         _packed = _short != null && _short.IsPacked ? _short : null;
@@ -164,8 +171,8 @@ public unsafe class WildcardMatch
             && timeout == WildcardEngine.InfiniteTimeout && ((int)options & 0x802) == 0
             && Ascii.IsValid(_matchPattern.AsSpan());
         bool asciiIgnoreCaseLiteral = asciiIgnoreCase && _literal;
-        if (asciiIgnoreCase && !_literal)
-            _segments = CompiledSegments.Create(_matchPattern, (options & WildcardOptions.Singleline) != 0, ignoreCaseAscii: true);
+        if (asciiIgnoreCase && hasStar)
+            _segments = CompiledSegments.Create(_matchPattern, (options & WildcardOptions.Singleline) != 0, ignoreCaseAscii: true, knownHasStar: true);
 #else
         bool asciiIgnoreCaseLiteral = false;
 #endif

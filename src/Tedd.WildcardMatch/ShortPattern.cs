@@ -21,9 +21,9 @@ internal sealed partial class ShortPattern
     private ShortPattern(Entry[] literals, ulong[]? asciiMasks, ulong stars, ulong questions, ulong accept, bool singleline, bool containsLf)
     { _literals = literals; _asciiMasks = asciiMasks; _stars = stars; _questions = questions; _accept = accept; _singleline = singleline; _containsLf = containsLf; }
 
-    internal static ShortPattern? Create(string pattern, bool singleline)
+    internal static ShortPattern? Create(string pattern, bool singleline, bool knownHasStar = false)
     {
-        if (pattern.Length > 63 || pattern.IndexOf('*') < 0) return null;
+        if (pattern.Length > 63 || (!knownHasStar && pattern.IndexOf('*') < 0)) return null;
         var packed = CreatePacked(pattern, singleline);
         if (packed != null) return packed;
         // H-055: bounded initialized scratch and collision-free low-bit buckets.

@@ -76,9 +76,9 @@ internal sealed class CompiledSegments
         }
     }
 
-    internal static CompiledSegments? Create(string pattern, bool singleline, bool ignoreCaseAscii = false) =>
+    internal static CompiledSegments? Create(string pattern, bool singleline, bool ignoreCaseAscii = false, bool knownHasStar = false) =>
         pattern.Length <= 8192 && !(pattern.Length >= 32 && pattern[0] == '?' && pattern[1] == '?')
-            && pattern.IndexOf('*') >= 0 && CountSegments(pattern) <= 64
+            && (knownHasStar || pattern.IndexOf('*') >= 0) && CountSegments(pattern) <= 64
             ? new CompiledSegments(pattern, singleline, ignoreCaseAscii) : null;
 
     private static int CountSegments(string pattern)

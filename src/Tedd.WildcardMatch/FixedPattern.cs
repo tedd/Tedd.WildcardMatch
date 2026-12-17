@@ -98,6 +98,8 @@ internal sealed class FixedPattern
 #endif
     }
 
+    internal static FixedPattern CreateKnown(string pattern, bool singleline) => new FixedPattern(pattern, singleline);
+
     internal static FixedPattern? Create(string pattern, bool singleline) =>
         pattern.IndexOf('*') < 0 && pattern.IndexOf('?') >= 0 ? new FixedPattern(pattern, singleline) : null;
 
