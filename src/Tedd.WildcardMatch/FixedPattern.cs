@@ -13,7 +13,12 @@ internal sealed class FixedPattern
     private readonly bool _singleline;
     private readonly int _leadingQuestions;
 #if NET10_0_OR_GREATER
+    private const ulong Lf4 = 0x000A_000A_000A_000AUL;
+    private const ulong Low15_4 = 0x7FFF_7FFF_7FFF_7FFFUL;
+    private const uint Lf2 = 0x000A_000AU;
+    private const uint Low15_2 = 0x7FFF_7FFFU;
     private readonly Vector128<ushort> _pattern0, _pattern1, _mask0, _mask1;
+    private readonly ulong _swarPat0, _swarPat1, _swarMask0, _swarMask1, _swarQHigh0, _swarQHigh1;
     private readonly Block[]? _blocks;
     private readonly struct Block
     {
@@ -58,6 +63,38 @@ internal sealed class FixedPattern
             _mask0 = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(mask));
             _mask1 = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(mask), (nuint)(pattern.Length - 8));
         }
+        else if (BitConverter.IsLittleEndian && pattern.Length >= 4 && pattern.Length <= 7)
+        {
+            ref byte p = ref Unsafe.As<char, byte>(ref MemoryMarshal.GetReference(pattern.AsSpan()));
+            _swarPat0 = Unsafe.ReadUnaligned<ulong>(ref p);
+            _swarPat1 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p, (pattern.Length - 4) * 2));
+            ulong m0 = 0, m1 = 0, q0 = 0, q1 = 0;
+            for (int i = 0; i < 4; i++)
+            {
+                int shift = i * 16;
+                if (pattern[i] == '?') q0 |= 0x8000UL << shift;
+                else m0 |= 0xFFFFUL << shift;
+                if (pattern[pattern.Length - 4 + i] == '?') q1 |= 0x8000UL << shift;
+                else m1 |= 0xFFFFUL << shift;
+            }
+            _swarMask0 = m0; _swarMask1 = m1; _swarQHigh0 = q0; _swarQHigh1 = q1;
+        }
+        else if (BitConverter.IsLittleEndian && (pattern.Length == 2 || pattern.Length == 3))
+        {
+            ref byte p = ref Unsafe.As<char, byte>(ref MemoryMarshal.GetReference(pattern.AsSpan()));
+            _swarPat0 = Unsafe.ReadUnaligned<uint>(ref p);
+            _swarPat1 = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref p, (pattern.Length - 2) * 2));
+            uint m0 = 0, m1 = 0, q0 = 0, q1 = 0;
+            for (int i = 0; i < 2; i++)
+            {
+                int shift = i * 16;
+                if (pattern[i] == '?') q0 |= 0x8000U << shift;
+                else m0 |= 0xFFFFU << shift;
+                if (pattern[pattern.Length - 2 + i] == '?') q1 |= 0x8000U << shift;
+                else m1 |= 0xFFFFU << shift;
+            }
+            _swarMask0 = m0; _swarMask1 = m1; _swarQHigh0 = q0; _swarQHigh1 = q1;
+        }
 #endif
     }
 
@@ -101,6 +138,40 @@ internal sealed class FixedPattern
                 bad |= (Vector128.Equals(a, lf) & ~_mask0) | (Vector128.Equals(b, lf) & ~_mask1);
             }
             return Vector128.EqualsAll(bad, Vector128<ushort>.Zero);
+        }
+        if (BitConverter.IsLittleEndian && length <= 7)
+        {
+            if (length >= 4)
+            {
+                ref byte text = ref Unsafe.As<char, byte>(ref MemoryMarshal.GetReference(input));
+                ulong a = Unsafe.ReadUnaligned<ulong>(ref text);
+                ulong b = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref text, (nuint)(length - 4) * 2));
+                ulong bad = ((a ^ _swarPat0) & _swarMask0) | ((b ^ _swarPat1) & _swarMask1);
+                if (!_singleline)
+                {
+                    ulong xa = a ^ Lf4, xb = b ^ Lf4;
+                    ulong lfA = ~(((xa & Low15_4) + Low15_4) | xa) & _swarQHigh0;
+                    ulong lfB = ~(((xb & Low15_4) + Low15_4) | xb) & _swarQHigh1;
+                    bad |= lfA | lfB;
+                }
+                return bad == 0;
+            }
+            if (length >= 2)
+            {
+                ref byte text = ref Unsafe.As<char, byte>(ref MemoryMarshal.GetReference(input));
+                uint a = Unsafe.ReadUnaligned<uint>(ref text);
+                uint b = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref text, (nuint)(length - 2) * 2));
+                uint bad = ((a ^ (uint)_swarPat0) & (uint)_swarMask0) | ((b ^ (uint)_swarPat1) & (uint)_swarMask1);
+                if (!_singleline)
+                {
+                    uint xa = a ^ Lf2, xb = b ^ Lf2;
+                    uint lfA = ~(((xa & Low15_2) + Low15_2) | xa) & (uint)_swarQHigh0;
+                    uint lfB = ~(((xb & Low15_2) + Low15_2) | xb) & (uint)_swarQHigh1;
+                    bad |= lfA | lfB;
+                }
+                return bad == 0;
+            }
+            return _singleline || input[0] != '\n';
         }
 #endif
         // H-020 portable fallback also bounds the plan footprint for huge patterns.
