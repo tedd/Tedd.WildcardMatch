@@ -116,11 +116,23 @@ internal sealed class CompiledSegments
 #endif
             return input.Slice(position, segment.Length).SequenceEqual(_pattern.AsSpan(segment.Offset, segment.Length));
         }
+#if NET10_0_OR_GREATER
+        ref char pRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(_pattern.AsSpan()), (nuint)segment.Offset);
+        ref char iRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(input), (nuint)position);
+        nuint len = (nuint)segment.Length;
+        bool ic = _ignoreCaseAscii;
+        for (nuint i = 0; i < len; i++)
+        {
+            char token = Unsafe.Add(ref pRef, i), value = Unsafe.Add(ref iRef, i);
+            if (token == '?' ? checkLf && value == '\n' : (ic ? !AsciiCharEqualsIgnoreCase(token, value) : token != value)) return false;
+        }
+#else
         for (int i = 0; i < segment.Length; i++)
         {
             char token = _pattern[segment.Offset + i], value = input[position + i];
             if (token == '?' ? checkLf && value == '\n' : (_ignoreCaseAscii ? !AsciiCharEqualsIgnoreCase(token, value) : token != value)) return false;
         }
+#endif
         return true;
     }
 
@@ -129,6 +141,23 @@ internal sealed class CompiledSegments
     {
         // IndexOf proved the complete literal anchor. Verify the surrounding
         // positions, including question marks that must reject interior LF.
+#if NET10_0_OR_GREATER
+        ref char pRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(_pattern.AsSpan()), (nuint)segment.Offset);
+        ref char iRef = ref Unsafe.Add(ref MemoryMarshal.GetReference(input), (nuint)position);
+        bool ic = _ignoreCaseAscii;
+        nuint anchorEnd = (nuint)segment.Anchor;
+        for (nuint i = 0; i < anchorEnd; i++)
+        {
+            char token = Unsafe.Add(ref pRef, i), value = Unsafe.Add(ref iRef, i);
+            if (token == '?' ? checkLf && value == '\n' : (ic ? !AsciiCharEqualsIgnoreCase(token, value) : token != value)) return false;
+        }
+        nuint segLen = (nuint)segment.Length;
+        for (nuint i = (nuint)(segment.Anchor + segment.AnchorLength); i < segLen; i++)
+        {
+            char token = Unsafe.Add(ref pRef, i), value = Unsafe.Add(ref iRef, i);
+            if (token == '?' ? checkLf && value == '\n' : (ic ? !AsciiCharEqualsIgnoreCase(token, value) : token != value)) return false;
+        }
+#else
         for (int i = 0; i < segment.Anchor; i++)
         {
             char token = _pattern[segment.Offset + i], value = input[position + i];
@@ -139,28 +168,37 @@ internal sealed class CompiledSegments
             char token = _pattern[segment.Offset + i], value = input[position + i];
             if (token == '?' ? checkLf && value == '\n' : (_ignoreCaseAscii ? !AsciiCharEqualsIgnoreCase(token, value) : token != value)) return false;
         }
+#endif
         return true;
     }
 
     private bool Window(ReadOnlySpan<char> input, bool checkLf)
     {
         if (input.Length < _minimum) return false;
-        int first = 0, last = _segments.Length, position = 0, limit = input.Length;
+        Segment[] segments = _segments;
+        int first = 0, last = segments.Length, position = 0, limit = input.Length;
         if (!_startsStar)
         {
-            ref readonly Segment prefix = ref _segments[first++];
+            ref readonly Segment prefix = ref segments[first++];
             if (!Matches(input, in prefix, position, checkLf)) return false;
             position += prefix.Length;
         }
         if (!_endsStar)
         {
-            ref readonly Segment suffix = ref _segments[--last];
+            ref readonly Segment suffix = ref segments[--last];
             limit -= suffix.Length;
             if (limit < position || !Matches(input, in suffix, limit, checkLf)) return false;
         }
+#if NET10_0_OR_GREATER
+        ref Segment segRef = ref MemoryMarshal.GetArrayDataReference(segments);
+#endif
         for (int i = first; i < last; i++)
         {
-            ref readonly Segment segment = ref _segments[i];
+#if NET10_0_OR_GREATER
+            ref readonly Segment segment = ref Unsafe.Add(ref segRef, (nuint)i);
+#else
+            ref readonly Segment segment = ref segments[i];
+#endif
             int max = input.Length - segment.Remaining - segment.Length;
             int candidate = position;
             // Rejected anchors advance monotonically; check each star-consumed
