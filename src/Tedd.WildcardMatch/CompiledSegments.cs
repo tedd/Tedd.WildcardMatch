@@ -18,8 +18,9 @@ internal sealed class CompiledSegments
     {
         internal readonly int Offset, Length, Anchor, AnchorLength, Remaining, Second;
         internal readonly char AnchorChar, SecondChar;
-        internal Segment(int offset, int length, int anchor, int anchorLength, int remaining, int second, char anchorChar, char secondChar)
-        { Second = second; Offset = offset; Length = length; Anchor = anchor; AnchorLength = anchorLength; Remaining = remaining; AnchorChar = anchorChar; SecondChar = secondChar; }
+        internal readonly bool QuestionsOnlyOutside;
+        internal Segment(int offset, int length, int anchor, int anchorLength, int remaining, int second, char anchorChar, char secondChar, bool questionsOnlyOutside)
+        { Second = second; Offset = offset; Length = length; Anchor = anchor; AnchorLength = anchorLength; Remaining = remaining; AnchorChar = anchorChar; SecondChar = secondChar; QuestionsOnlyOutside = questionsOnlyOutside; }
     }
 
     private CompiledSegments(string pattern, bool singleline)
@@ -56,14 +57,20 @@ internal sealed class CompiledSegments
                 for (int i = end - 1; i >= offset; i--) if (pattern[i] != '?' && i - offset != anchor) { second = i - offset; break; }
             char anchorChar = anchor >= 0 ? pattern[offset + anchor] : '\0';
             char secondChar = second >= 0 ? pattern[offset + second] : '\0';
-            _segments[segmentIndex++] = new Segment(offset, end - offset, anchor, anchorLength, 0, second, anchorChar, secondChar);
+            bool questionsOnlyOutside = anchor >= 0;
+            if (questionsOnlyOutside)
+            {
+                for (int i = 0; i < anchor; i++) if (pattern[offset + i] != '?') { questionsOnlyOutside = false; break; }
+                for (int i = anchor + anchorLength; questionsOnlyOutside && i < end - offset; i++) if (pattern[offset + i] != '?') { questionsOnlyOutside = false; break; }
+            }
+            _segments[segmentIndex++] = new Segment(offset, end - offset, anchor, anchorLength, 0, second, anchorChar, secondChar, questionsOnlyOutside);
             offset = end;
         }
         int remaining = 0;
         for (int i = _segments.Length - 1; i >= 0; i--)
         {
             Segment s = _segments[i];
-            _segments[i] = new Segment(s.Offset, s.Length, s.Anchor, s.AnchorLength, remaining, s.Second, s.AnchorChar, s.SecondChar);
+            _segments[i] = new Segment(s.Offset, s.Length, s.Anchor, s.AnchorLength, remaining, s.Second, s.AnchorChar, s.SecondChar, s.QuestionsOnlyOutside);
             remaining += s.Length;
         }
     }
@@ -90,60 +97,63 @@ internal sealed class CompiledSegments
     {
         if (!_singleline && !_containsLf)
         {
+            // Without a literal LF, any interior LF rejects the whole match.
+            // Check once after Window succeeds so mismatches and gaps pay zero LF scans.
             if (input.Length > 0 && input[input.Length - 1] == '\n') input = input.Slice(0, input.Length - 1);
-            return Window(input);
+            return Window(input, checkLf: false) && input.IndexOf('\n') < 0;
         }
-        return Window(input) || (input.Length > 0 && input[input.Length - 1] == '\n' && Window(input.Slice(0, input.Length - 1)));
+        bool checkLf = !_singleline;
+        return Window(input, checkLf) || (input.Length > 0 && input[input.Length - 1] == '\n' && Window(input.Slice(0, input.Length - 1), checkLf));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool Matches(ReadOnlySpan<char> input, in Segment segment, int position)
+    private bool Matches(ReadOnlySpan<char> input, in Segment segment, int position, bool checkLf)
     {
         // H-020: an all-question segment needs only a bulk LF test, not token dispatch.
-        if (segment.Anchor < 0) return _singleline || input.Slice(position, segment.Length).IndexOf('\n') < 0;
+        if (segment.Anchor < 0) return !checkLf || input.Slice(position, segment.Length).IndexOf('\n') < 0;
         if (segment.AnchorLength == segment.Length)
             return input.Slice(position, segment.Length).SequenceEqual(_pattern.AsSpan(segment.Offset, segment.Length));
         for (int i = 0; i < segment.Length; i++)
         {
             char token = _pattern[segment.Offset + i], value = input[position + i];
-            if (token == '?' ? !_singleline && value == '\n' : token != value) return false;
+            if (token == '?' ? checkLf && value == '\n' : token != value) return false;
         }
         return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool MatchesOutsideAnchor(ReadOnlySpan<char> input, in Segment segment, int position)
+    private bool MatchesOutsideAnchor(ReadOnlySpan<char> input, in Segment segment, int position, bool checkLf)
     {
         // IndexOf proved the complete literal anchor. Verify the surrounding
         // positions, including question marks that must reject interior LF.
         for (int i = 0; i < segment.Anchor; i++)
         {
             char token = _pattern[segment.Offset + i], value = input[position + i];
-            if (token == '?' ? !_singleline && value == '\n' : token != value) return false;
+            if (token == '?' ? checkLf && value == '\n' : token != value) return false;
         }
         for (int i = segment.Anchor + segment.AnchorLength; i < segment.Length; i++)
         {
             char token = _pattern[segment.Offset + i], value = input[position + i];
-            if (token == '?' ? !_singleline && value == '\n' : token != value) return false;
+            if (token == '?' ? checkLf && value == '\n' : token != value) return false;
         }
         return true;
     }
 
-    private bool Window(ReadOnlySpan<char> input)
+    private bool Window(ReadOnlySpan<char> input, bool checkLf)
     {
         if (input.Length < _minimum) return false;
         int first = 0, last = _segments.Length, position = 0, limit = input.Length;
         if (!_startsStar)
         {
             ref readonly Segment prefix = ref _segments[first++];
-            if (!Matches(input, in prefix, position)) return false;
+            if (!Matches(input, in prefix, position, checkLf)) return false;
             position += prefix.Length;
         }
         if (!_endsStar)
         {
             ref readonly Segment suffix = ref _segments[--last];
             limit -= suffix.Length;
-            if (limit < position || !Matches(input, in suffix, limit)) return false;
+            if (limit < position || !Matches(input, in suffix, limit, checkLf)) return false;
         }
         for (int i = first; i < last; i++)
         {
@@ -212,17 +222,17 @@ internal sealed class CompiledSegments
                     if (found < 0) return false;
                     candidate += found;
                 }
-                if (!_singleline && candidate > checkedUntil && input.Slice(checkedUntil, candidate - checkedUntil).IndexOf('\n') >= 0) return false;
+                if (checkLf && candidate > checkedUntil && input.Slice(checkedUntil, candidate - checkedUntil).IndexOf('\n') >= 0) return false;
                 checkedUntil = candidate;
-                // A complete literal anchor has already been compared by IndexOf.
-                if (segment.AnchorLength == segment.Length ||
+                // A complete literal anchor (or questions-only outside anchor when not checking LF) is already proven by IndexOf.
+                if (segment.AnchorLength == segment.Length || (!checkLf && segment.QuestionsOnlyOutside) ||
                     ((segment.Second < 0 || input[candidate + segment.Second] == segment.SecondChar) &&
-                     (segment.Anchor < 0 ? Matches(input, in segment, candidate) : MatchesOutsideAnchor(input, in segment, candidate)))) break;
+                     (segment.Anchor < 0 ? Matches(input, in segment, candidate, checkLf) : MatchesOutsideAnchor(input, in segment, candidate, checkLf)))) break;
                 if (segment.Anchor < 0) return false;
                 candidate++;
             }
             position = candidate + segment.Length;
         }
-        return _singleline || input.Slice(position, limit - position).IndexOf('\n') < 0;
+        return !checkLf || limit <= position || input.Slice(position, limit - position).IndexOf('\n') < 0;
     }
 }
