@@ -1,11 +1,15 @@
 using System;
 using System.Runtime.CompilerServices;
+#if NET10_0_OR_GREATER
+using System.Runtime.InteropServices;
+#endif
 
 namespace Tedd;
 
 internal sealed partial class ShortPattern
 {
     private readonly Entry[] _literals;
+    private readonly ulong[]? _asciiMasks;
     private readonly ulong _stars, _questions, _accept;
     private readonly bool _singleline, _containsLf;
     private readonly struct Entry
@@ -14,8 +18,8 @@ internal sealed partial class ShortPattern
         internal readonly ulong Mask;
         internal Entry(char code, ulong mask) { Code = code; Mask = mask; }
     }
-    private ShortPattern(Entry[] literals, ulong stars, ulong questions, ulong accept, bool singleline, bool containsLf)
-    { _literals = literals; _stars = stars; _questions = questions; _accept = accept; _singleline = singleline; _containsLf = containsLf; }
+    private ShortPattern(Entry[] literals, ulong[]? asciiMasks, ulong stars, ulong questions, ulong accept, bool singleline, bool containsLf)
+    { _literals = literals; _asciiMasks = asciiMasks; _stars = stars; _questions = questions; _accept = accept; _singleline = singleline; _containsLf = containsLf; }
 
     internal static ShortPattern? Create(string pattern, bool singleline)
     {
@@ -29,6 +33,7 @@ internal sealed partial class ShortPattern
         int count = 0, tokenIndex = 0;
         ulong stars = 0, questions = 0;
         bool previousStar = false, containsLf = false;
+        bool allAscii = true;
         foreach (char token in pattern)
         {
             if (token == '\n') containsLf = true;
@@ -39,11 +44,19 @@ internal sealed partial class ShortPattern
             else if (token == '?') questions |= bit;
             else
             {
+                if (token >= 128) allAscii = false;
                 int index = 0;
                 while (index < count && codes[index] != token) index++;
                 if (index == count) { codes[count] = token; masks[count++] = 0; }
                 masks[index] |= bit;
             }
+        }
+        if (allAscii)
+        {
+            var ascii = new ulong[128];
+            if (questions != 0) Array.Fill(ascii, questions);
+            for (int i = 0; i < count; i++) ascii[codes[i]] |= masks[i];
+            return new ShortPattern(Array.Empty<Entry>(), ascii, stars, questions, 1UL << tokenIndex, singleline, containsLf);
         }
         int size = 1;
         while (size <= 64)
@@ -58,7 +71,7 @@ internal sealed partial class ShortPattern
         if (size > 64) return null;
         var entries = new Entry[size];
         for (int i = 0; i < count; i++) entries[codes[i] & (size - 1)] = new Entry(codes[i], masks[i]);
-        return new ShortPattern(entries, stars, questions, 1UL << tokenIndex, singleline, containsLf);
+        return new ShortPattern(entries, null, stars, questions, 1UL << tokenIndex, singleline, containsLf);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -73,14 +86,25 @@ internal sealed partial class ShortPattern
             return MatchWithoutLineChecks(input) && input.IndexOf('\n') < 0;
         }
         ulong active = 1 | ((1 & _stars) << 1);
+        ulong[]? ascii = _asciiMasks;
         for (int i = 0; i < input.Length; i++)
         {
             char value = input[i];
             if (i == input.Length - 1 && value == '\n' && (active & _accept) != 0) return true;
-            ref readonly Entry entry = ref _literals[value & (_literals.Length - 1)];
-            ulong literals = entry.Code == value ? entry.Mask : 0;
             bool canConsume = _singleline || value != '\n';
-            active = ((active & (literals | (canConsume ? _questions : 0))) << 1) | (canConsume ? active & _stars : 0);
+            ulong mask;
+            if (ascii != null)
+            {
+                ulong m = value < 128 ? ascii[value] : _questions;
+                mask = canConsume ? m : (m & ~_questions);
+            }
+            else
+            {
+                ref readonly Entry entry = ref _literals[value & (_literals.Length - 1)];
+                ulong literals = entry.Code == value ? entry.Mask : 0;
+                mask = literals | (canConsume ? _questions : 0);
+            }
+            active = ((active & mask) << 1) | (canConsume ? active & _stars : 0);
             // Consecutive stars were collapsed: one epsilon step closes every state.
             // At most 63 tokens leave bit 63 for acceptance; no shift by 64 occurs.
             active |= (active & _stars) << 1;
@@ -92,14 +116,44 @@ internal sealed partial class ShortPattern
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool MatchWithoutLineChecks(ReadOnlySpan<char> input)
     {
-        ulong active = 1 | ((1 & _stars) << 1);
+        ulong stars = _stars, questions = _questions;
+        ulong active = 1 | ((1 & stars) << 1);
+        ulong[]? ascii = _asciiMasks;
+        if (ascii != null)
+        {
+#if NET10_0_OR_GREATER
+            ref ulong asciiRef = ref MemoryMarshal.GetArrayDataReference(ascii);
+            ref char textRef = ref MemoryMarshal.GetReference(input);
+            nuint length = (nuint)input.Length;
+            for (nuint i = 0; i < length; i++)
+            {
+                char value = Unsafe.Add(ref textRef, i);
+                ulong mask = value < 128 ? Unsafe.Add(ref asciiRef, (nuint)value) : questions;
+                active = ((active & mask) << 1) | (active & stars);
+                active |= (active & stars) << 1;
+                if (active == 0) return false;
+            }
+#else
+            for (int i = 0; i < input.Length; i++)
+            {
+                char value = input[i];
+                ulong mask = value < 128 ? ascii[value] : questions;
+                active = ((active & mask) << 1) | (active & stars);
+                active |= (active & stars) << 1;
+                if (active == 0) return false;
+            }
+#endif
+            return (active & _accept) != 0;
+        }
+        Entry[] table = _literals;
+        int tableMask = table.Length - 1;
         for (int i = 0; i < input.Length; i++)
         {
             char value = input[i];
-            ref readonly Entry entry = ref _literals[value & (_literals.Length - 1)];
+            ref readonly Entry entry = ref table[value & tableMask];
             ulong literals = entry.Code == value ? entry.Mask : 0;
-            active = ((active & (literals | _questions)) << 1) | (active & _stars);
-            active |= (active & _stars) << 1;
+            active = ((active & (literals | questions)) << 1) | (active & stars);
+            active |= (active & stars) << 1;
             if (active == 0) return false;
         }
         return (active & _accept) != 0;
