@@ -24,20 +24,12 @@ internal sealed class CompiledSegments
         { Second = second; Offset = offset; Length = length; Anchor = anchor; AnchorLength = anchorLength; Remaining = remaining; AnchorChar = anchorChar; SecondChar = secondChar; QuestionsOnlyOutside = questionsOnlyOutside; }
     }
 
-    private CompiledSegments(string pattern, bool singleline, bool ignoreCaseAscii = false)
+    private CompiledSegments(string pattern, bool singleline, bool ignoreCaseAscii, int count, int minimum)
     {
         _pattern = pattern; _singleline = singleline; _ignoreCaseAscii = ignoreCaseAscii;
         _startsStar = pattern[0] == '*'; _endsStar = pattern[pattern.Length - 1] == '*';
         _containsLf = pattern.IndexOf('\n') >= 0;
-        // H-056: two passes allocate exactly the descriptors needed, without a List.
-        int count = 0;
-        for (int i = 0; i < pattern.Length;)
-        {
-            if (pattern[i] == '*') { i++; continue; }
-            int start = i++;
-            while (i < pattern.Length && pattern[i] != '*') i++;
-            count++; _minimum += i - start;
-        }
+        _minimum = minimum;
         _segments = count == 0 ? Array.Empty<Segment>() : new Segment[count];
         int segmentIndex = 0;
         for (int offset = 0; offset < pattern.Length;)
@@ -76,21 +68,21 @@ internal sealed class CompiledSegments
         }
     }
 
-    internal static CompiledSegments? Create(string pattern, bool singleline, bool ignoreCaseAscii = false, bool knownHasStar = false) =>
-        pattern.Length <= 8192 && !(pattern.Length >= 32 && pattern[0] == '?' && pattern[1] == '?')
-            && (knownHasStar || pattern.IndexOf('*') >= 0) && CountSegments(pattern) <= 64
-            ? new CompiledSegments(pattern, singleline, ignoreCaseAscii) : null;
-
-    private static int CountSegments(string pattern)
+    internal static CompiledSegments? Create(string pattern, bool singleline, bool ignoreCaseAscii = false, bool knownHasStar = false)
     {
-        int count = 0;
-        bool inSegment = false;
-        foreach (char token in pattern)
+        if (pattern.Length > 8192 || (pattern.Length >= 32 && pattern[0] == '?' && pattern[1] == '?')
+            || (!knownHasStar && pattern.IndexOf('*') < 0))
+            return null;
+        int count = 0, minimum = 0;
+        for (int i = 0; i < pattern.Length;)
         {
-            if (token == '*') inSegment = false;
-            else if (!inSegment) { inSegment = true; if (++count > 64) break; }
+            if (pattern[i] == '*') { i++; continue; }
+            int start = i++;
+            while (i < pattern.Length && pattern[i] != '*') i++;
+            if (++count > 64) return null;
+            minimum += i - start;
         }
-        return count;
+        return new CompiledSegments(pattern, singleline, ignoreCaseAscii, count, minimum);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
