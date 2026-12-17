@@ -96,6 +96,17 @@ Direct static calls avoid pattern translation and Regex cache lookup. Reusable d
 
 The [published comparison](https://tedd.no/Tedd.WildcardMatch/#benchmarks) measures direct static/reused and Regex static/reused/compiled calls against FastWildcard 3.1.0, WildcardMatch 1.0.7, DotNet.Glob 3.1.3, and native Krauss, Git wildmatch, Zema wildcards and PCRE2 JIT on .NET 10. It covers three short-string fixtures (4–16 UTF-16 code units) and a long-string fixture (every input exceeds 1,000), with both matches and misses. An independent dynamic-programming oracle validates every measured input. Reusable-pattern construction is measured separately.
 
+In v2.4.0 (measured on .NET 10.0.16, AMD Ryzen 9 5950X, BenchmarkDotNet 0.15.8, 3 launches × 10 × 100 ms iterations, 0 B managed allocation per match):
+
+| Workload | Pattern | Tedd direct · reused | Tedd direct · static | DotNet.Glob | FastWildcard | WildcardMatch |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Literal | `report-2026.txt` | **6.29 ns** | 18.52 ns | 19.11 ns | 93.61 ns | 37.88 ns |
+| Question marks | `report-??.txt` | **6.01 ns** | 23.66 ns | 27.56 ns | 106.46 ns | 42.87 ns |
+| Multiple stars | `*a?c*e*` | **10.70 ns** | 48.61 ns | 79.38 ns | 92.50 ns | 180.68 ns |
+| Long text (>1,000 chars) | `*alpha*beta??*omega*` | **241.63 ns** | 299.13 ns | 9,745.37 ns | 381.31 ns | 16,604.89 ns |
+
+v2.4.0 also adds borrow-free 64-bit/32-bit SWAR matching for short fixed patterns (1–7 chars), AVX2 `Vector256` dual-anchor and static fixed-pattern matching, direct 128-entry ASCII lookup tables in `ShortPattern`, zero-allocation `stackalloc`/`ArrayPool` translation in `WildcardRegex`, and vectorized/zero-overhead ASCII `IgnoreCase` fast paths across literal, fixed, short, segment, and static matchers (up to 37.8× faster on ASCII case-insensitive wildcard workloads in DotNetLab steady-state measurements).
+
 The website displays short- and long-string comparisons side by side. Graphs compare the reusable direct Tedd matcher with managed competitors and the fastest measured native mode; tables retain all 110 cases, including batching, per-input normal/suppressed transitions, shared/cloned native buffers, construction and transition controls. Full timing tables, samples, confidence intervals and source pins accompany the measured source, runtime and machine. Results describe the selected corpus and API lifetimes; they do not establish a universal library ranking. [Measurement data](site/assets/package-comparison.json) and [benchmark commands](src/Tedd.WildcardMatch.Benchmark/README.md) are included in the repository.
 
 ## Build and release
