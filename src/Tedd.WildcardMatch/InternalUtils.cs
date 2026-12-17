@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Buffers;
 using System.Text.RegularExpressions;
 
 namespace Tedd;
@@ -65,33 +66,44 @@ internal static class InternalUtils
 
         // Each UTF-16 code unit emits at most two characters; only the initialized prefix
         // is copied into the result. The escape set deliberately excludes ']' and '}'.
-        var buffer = new char[checked(wildcard.Length * 2 + 2)];
-        int position = 0;
-        buffer[position++] = '^';
-        foreach (char character in wildcard)
+        int maxLen = checked(wildcard.Length * 2 + 2);
+        char[]? rented = null;
+        Span<char> buffer = maxLen <= 256 ? stackalloc char[maxLen] :
+            (rented = ArrayPool<char>.Shared.Rent(maxLen)).AsSpan(0, maxLen);
+        try
         {
-            if (character == '*')
+            int position = 0;
+            buffer[position++] = '^';
+            bool[] escaped = EscapedCharacters;
+            foreach (char character in wildcard)
             {
-                buffer[position++] = '.';
-                buffer[position++] = '*';
-            }
-            else if (character == '?')
-                buffer[position++] = '.';
-            else
-            {
-                if (character < EscapedCharacters.Length && EscapedCharacters[character])
-                    buffer[position++] = '\\';
-                buffer[position++] = character switch
+                if (character == '*')
                 {
-                    '\t' => 't',
-                    '\n' => 'n',
-                    '\r' => 'r',
-                    '\f' => 'f',
-                    _ => character
-                };
+                    buffer[position++] = '.';
+                    buffer[position++] = '*';
+                }
+                else if (character == '?')
+                    buffer[position++] = '.';
+                else
+                {
+                    if (character < escaped.Length && escaped[character])
+                        buffer[position++] = '\\';
+                    buffer[position++] = character switch
+                    {
+                        '\t' => 't',
+                        '\n' => 'n',
+                        '\r' => 'r',
+                        '\f' => 'f',
+                        _ => character
+                    };
+                }
             }
+            buffer[position++] = '$';
+            return new string(buffer.Slice(0, position));
         }
-        buffer[position++] = '$';
-        return new string(buffer, 0, position);
+        finally
+        {
+            if (rented != null) ArrayPool<char>.Shared.Return(rented);
+        }
     }
 }
