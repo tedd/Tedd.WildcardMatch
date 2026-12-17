@@ -1,5 +1,8 @@
 using System;
 using System.Buffers;
+#if NET10_0_OR_GREATER
+using System.Text;
+#endif
 using System.Threading;
 using System.Runtime.CompilerServices;
 
@@ -156,7 +159,14 @@ public unsafe class WildcardMatch
         _packed = _short != null && _short.IsPacked ? _short : null;
         // Bind the fallback once; common direct paths remain visible to callers
         // that inline IsMatch, without inlining the full option engine.
-        _stringMatch = !_fast ? &MatchSlowString
+#if NET10_0_OR_GREATER
+        bool asciiIgnoreCaseLiteral = _literal && (_caseBehavior == 1 || _caseBehavior == 2)
+            && timeout == WildcardEngine.InfiniteTimeout && ((int)options & 0x802) == 0
+            && Ascii.IsValid(_matchPattern.AsSpan());
+#else
+        bool asciiIgnoreCaseLiteral = false;
+#endif
+        _stringMatch = !_fast ? (asciiIgnoreCaseLiteral ? &MatchAsciiIgnoreCaseLiteralString : &MatchSlowString)
             : _literal ? &MatchLiteralString
             : _fixed != null ? &MatchFixedString
             : _short != null ? (_short.IsPacked ? &MatchPackedString : &MatchShortString)
@@ -192,6 +202,22 @@ public unsafe class WildcardMatch
     private static bool MatchSlowString(WildcardMatch matcher, string input) => WildcardEngine.IsMatch(input, matcher._matchPattern,
         matcher._options, matcher._caseBehavior, matcher._literal, matcher._timeout, matcher.Wildcard,
         matcher._prefix, matcher._suffix, matcher._leadingQuestions);
+
+#if NET10_0_OR_GREATER
+    private static bool MatchAsciiIgnoreCaseLiteralString(WildcardMatch matcher, string input)
+    {
+        string pattern = matcher._matchPattern;
+        int length = pattern.Length;
+        uint diff = (uint)(input.Length - length);
+        if (diff != 0 && (diff != 1 || input[length] != '\n')) return false;
+        ReadOnlySpan<char> inputSpan = input.AsSpan(0, length);
+        if (Ascii.EqualsIgnoreCase(inputSpan, pattern.AsSpan())) return true;
+        if (Ascii.IsValid(inputSpan)) return false;
+        return MatchSlowString(matcher, input);
+    }
+#else
+    private static bool MatchAsciiIgnoreCaseLiteralString(WildcardMatch matcher, string input) => MatchSlowString(matcher, input);
+#endif
 
     /// <summary>Matches a borrowed input slice without copying or retaining it.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
