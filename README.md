@@ -111,4 +111,4 @@ The static website is in `site/`. Its [Pages workflow](.github/workflows/pages.y
 
 ## License
 
-[GNU Lesser General Public License 2.1](LICENSE).
+[Apache License 2.0](LICENSE).

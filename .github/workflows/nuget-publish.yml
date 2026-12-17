@@ -71,8 +71,11 @@ jobs:
           if-no-files-found: error
 
   publish:
+    permissions:
+      contents: read
+      id-token: write
     needs: build-test
-    if: github.ref == 'refs/heads/deploy' && needs.build-test.outputs.release-changed == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: github.ref == 'refs/heads/deploy' && needs.build-test.outputs.release-changed == 'true' && github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: nuget
     steps:
@@ -91,10 +94,16 @@ jobs:
         with:
           name: nuget-packages
           path: artifacts/packages
+      - name: Log in to NuGet.org with OIDC
+        id: nuget_login
+        uses: NuGet/login@v1
+        with:
+          user: tedd
+
       - name: Publish package and symbols
         shell: pwsh
         env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: ${{ steps.nuget_login.outputs.NUGET_API_KEY }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:NUGET_API_KEY)) { throw 'NUGET_API_KEY is required.' }
           $packages = @(Get-ChildItem -LiteralPath artifacts/packages -Filter '*.nupkg')
