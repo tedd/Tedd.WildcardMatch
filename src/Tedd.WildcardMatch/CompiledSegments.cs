@@ -17,8 +17,9 @@ internal sealed class CompiledSegments
     private readonly struct Segment
     {
         internal readonly int Offset, Length, Anchor, AnchorLength, Remaining, Second;
-        internal Segment(int offset, int length, int anchor, int anchorLength, int remaining, int second = -1)
-        { Second = second; Offset = offset; Length = length; Anchor = anchor; AnchorLength = anchorLength; Remaining = remaining; }
+        internal readonly char AnchorChar, SecondChar;
+        internal Segment(int offset, int length, int anchor, int anchorLength, int remaining, int second, char anchorChar, char secondChar)
+        { Second = second; Offset = offset; Length = length; Anchor = anchor; AnchorLength = anchorLength; Remaining = remaining; AnchorChar = anchorChar; SecondChar = secondChar; }
     }
 
     private CompiledSegments(string pattern, bool singleline)
@@ -53,14 +54,16 @@ internal sealed class CompiledSegments
             int second = -1;
             if (anchorLength == 1)
                 for (int i = end - 1; i >= offset; i--) if (pattern[i] != '?' && i - offset != anchor) { second = i - offset; break; }
-            _segments[segmentIndex++] = new Segment(offset, end - offset, anchor, anchorLength, 0, second);
+            char anchorChar = anchor >= 0 ? pattern[offset + anchor] : '\0';
+            char secondChar = second >= 0 ? pattern[offset + second] : '\0';
+            _segments[segmentIndex++] = new Segment(offset, end - offset, anchor, anchorLength, 0, second, anchorChar, secondChar);
             offset = end;
         }
         int remaining = 0;
         for (int i = _segments.Length - 1; i >= 0; i--)
         {
             Segment s = _segments[i];
-            _segments[i] = new Segment(s.Offset, s.Length, s.Anchor, s.AnchorLength, remaining, s.Second);
+            _segments[i] = new Segment(s.Offset, s.Length, s.Anchor, s.AnchorLength, remaining, s.Second, s.AnchorChar, s.SecondChar);
             remaining += s.Length;
         }
     }
@@ -163,8 +166,8 @@ internal sealed class CompiledSegments
                     {
                         // H-048+: 16-lane AVX2 + 8-lane SSE2 dual-anchor SIMD scan with hoisted broadcasts.
                         ref ushort text = ref Unsafe.As<char, ushort>(ref MemoryMarshal.GetReference(input));
-                        ushort anchorChar = _pattern[segment.Offset + segment.Anchor];
-                        ushort secondChar = _pattern[segment.Offset + segment.Second];
+                        ushort anchorChar = segment.AnchorChar;
+                        ushort secondChar = segment.SecondChar;
                         int next = candidate;
                         found = -1;
                         if (Vector256.IsHardwareAccelerated && max - next >= 15)
@@ -197,21 +200,23 @@ internal sealed class CompiledSegments
                         }
                         if (found < 0)
                         {
-                            int tail = input.Slice(next + segment.Anchor, max - next + segment.AnchorLength).IndexOf(_pattern.AsSpan(segment.Offset + segment.Anchor, segment.AnchorLength));
+                            int tail = input.Slice(next + segment.Anchor, max - next + segment.AnchorLength).IndexOf(segment.AnchorChar);
                             if (tail >= 0) found = next - candidate + tail;
                         }
                     }
                     else
 #endif
-                        found = input.Slice(searchStart, searchLength).IndexOf(_pattern.AsSpan(segment.Offset + segment.Anchor, segment.AnchorLength));
+                        found = segment.AnchorLength == 1
+                            ? input.Slice(searchStart, searchLength).IndexOf(segment.AnchorChar)
+                            : input.Slice(searchStart, searchLength).IndexOf(_pattern.AsSpan(segment.Offset + segment.Anchor, segment.AnchorLength));
                     if (found < 0) return false;
                     candidate += found;
                 }
-                if (!_singleline && input.Slice(checkedUntil, candidate - checkedUntil).IndexOf('\n') >= 0) return false;
+                if (!_singleline && candidate > checkedUntil && input.Slice(checkedUntil, candidate - checkedUntil).IndexOf('\n') >= 0) return false;
                 checkedUntil = candidate;
                 // A complete literal anchor has already been compared by IndexOf.
                 if (segment.AnchorLength == segment.Length ||
-                    ((segment.Second < 0 || input[candidate + segment.Second] == _pattern[segment.Offset + segment.Second]) &&
+                    ((segment.Second < 0 || input[candidate + segment.Second] == segment.SecondChar) &&
                      (segment.Anchor < 0 ? Matches(input, in segment, candidate) : MatchesOutsideAnchor(input, in segment, candidate)))) break;
                 if (segment.Anchor < 0) return false;
                 candidate++;
