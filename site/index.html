@@ -10,8 +10,9 @@
   <meta property="og:type" content="website">
   <title>Tedd.WildcardMatch — wildcard matching for .NET</title>
   <link rel="icon" href="assets/wildcard-icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css?v=2.3.0">
-  <script src="app.js?v=2.3.0-2" defer></script>
+  <link rel="stylesheet" href="styles.css?v=2.4.0">
+  <script src="app.js?v=2.4.0" defer></script>
+  <noscript><style>.panel-tabs,.panel-graph{display:none}[data-tab-panel="table"]{display:block!important}</style></noscript>
   <link rel="stylesheet" href="https://tedd.no/shared/project.css">
   <script src="https://tedd.no/shared/project.js"></script>
 </head>
@@ -153,7 +154,7 @@ bool third = matcher.IsMatch(input);</code></pre></div>
 <div class="bar-row"><span>Zema wildcards (C++) &#183; batch_shared</span><div class="bar-track"><i class="bar other" style="width:1.06%"></i></div><b>0.05</b></div>
 </div></figure><p class="chart-summary">Reusable direct matcher: <strong data-direct-speedup>0.97×</strong> the throughput of the next-fastest tested library on this workload.</p></div>
 </div>
-<div class="results-panel"><div class="results-heading"><h3>All matching comparisons</h3><p>100 cases · lower time is better</p></div><div class="table-scroll"><table><caption>Every managed and native matching call and storage mode</caption><thead><tr><th scope="col">Workload</th><th scope="col">Implementation</th><th scope="col">Call / storage</th><th scope="col">Mean ns</th><th scope="col">Error ± ns</th><th scope="col">Managed B/match</th></tr></thead><tbody>
+<div class="results-panel" data-results-panel="matching"><div class="results-heading"><div class="results-heading-copy"><h3>All matching comparisons</h3><p>100 cases · lower time is better</p></div><div class="panel-tabs" role="tablist" aria-label="All matching comparisons view"><button type="button" class="panel-tab" role="tab" id="tab-matching-graph" aria-controls="panel-matching-graph" aria-selected="true" data-tab-target="graph">Graph</button><button type="button" class="panel-tab" role="tab" id="tab-matching-table" aria-controls="panel-matching-table" aria-selected="false" tabindex="-1" data-tab-target="table">Table</button></div></div><div class="panel-graph" id="panel-matching-graph" role="tabpanel" aria-labelledby="tab-matching-graph" data-tab-panel="graph"></div><div class="table-scroll" id="panel-matching-table" role="tabpanel" aria-labelledby="tab-matching-table" data-tab-panel="table" hidden><table><caption>Every managed and native matching call and storage mode</caption><thead><tr><th scope="col">Workload</th><th scope="col">Implementation</th><th scope="col">Call / storage</th><th scope="col">Mean ns</th><th scope="col">Error ± ns</th><th scope="col">Managed B/match</th></tr></thead><tbody>
 <tr class="comparison-ours"><th scope="row">Literal</th><td>Tedd direct &#183; reused</td><td>managed</td><td>6.292</td><td>0.373</td><td>0</td></tr>
 <tr><th scope="row">Literal</th><td>Krauss (C++)</td><td>batch_shared</td><td>9.325</td><td>0.003</td><td>0</td></tr>
 <tr><th scope="row">Literal</th><td>Krauss (C++)</td><td>batch_cloned</td><td>9.420</td><td>0.179</td><td>0</td></tr>
@@ -255,7 +256,7 @@ bool third = matcher.IsMatch(input);</code></pre></div>
 <tr class="comparison-ours"><th scope="row">Long text</th><td>Tedd Regex &#183; reused</td><td>managed</td><td>30260.606</td><td>2066.559</td><td>0</td></tr>
 <tr class="comparison-ours"><th scope="row">Long text</th><td>Tedd Regex &#183; static</td><td>managed</td><td>30291.855</td><td>1676.857</td><td>80</td></tr>
 </tbody></table></div></div>
-<div class="results-panel"><div class="results-heading"><h3>Pattern construction</h3><p>8 cases · excluded from reused matching</p></div><div class="table-scroll"><table><caption>Pattern construction time and managed allocation</caption><thead><tr><th scope="col">Pattern</th><th scope="col">Implementation</th><th scope="col">Mean ns</th><th scope="col">Error ± ns</th><th scope="col">Managed B/construction</th></tr></thead><tbody>
+<div class="results-panel" data-results-panel="construction"><div class="results-heading"><div class="results-heading-copy"><h3>Pattern construction</h3><p>8 cases · excluded from reused matching</p></div><div class="panel-tabs" role="tablist" aria-label="Pattern construction view"><button type="button" class="panel-tab" role="tab" id="tab-construction-graph" aria-controls="panel-construction-graph" aria-selected="true" data-tab-target="graph">Graph</button><button type="button" class="panel-tab" role="tab" id="tab-construction-table" aria-controls="panel-construction-table" aria-selected="false" tabindex="-1" data-tab-target="table">Table</button></div></div><div class="panel-graph" id="panel-construction-graph" role="tabpanel" aria-labelledby="tab-construction-graph" data-tab-panel="graph"></div><div class="table-scroll" id="panel-construction-table" role="tabpanel" aria-labelledby="tab-construction-table" data-tab-panel="table" hidden><table><caption>Pattern construction time and managed allocation</caption><thead><tr><th scope="col">Pattern</th><th scope="col">Implementation</th><th scope="col">Mean ns</th><th scope="col">Error ± ns</th><th scope="col">Managed B/construction</th></tr></thead><tbody>
 <tr><th scope="row"><code>*a?c*e*</code></th><td>Tedd direct &#183; reused</td><td>151.001</td><td>10.244</td><td>336</td></tr>
 <tr><th scope="row"><code>*a?c*e*</code></th><td>Tedd Regex &#183; reused</td><td>2774.247</td><td>196.057</td><td>1944</td></tr>
 <tr><th scope="row"><code>*a?c*e*</code></th><td>Tedd Regex &#183; compiled</td><td>20972.197</td><td>1693.570</td><td>12640</td></tr>
@@ -265,7 +266,7 @@ bool third = matcher.IsMatch(input);</code></pre></div>
 <tr><th scope="row"><code>report-??.txt</code></th><td>Tedd Regex &#183; compiled</td><td>13400.804</td><td>1039.285</td><td>8368</td></tr>
 <tr><th scope="row"><code>report-??.txt</code></th><td>DotNet.Glob (C#)</td><td>875.915</td><td>63.406</td><td>976</td></tr>
 </tbody></table></div></div>
-<div class="results-panel"><div class="results-heading"><h3>Managed / native transition control</h3><p>2 cases · trivial native function</p></div><div class="table-scroll"><table><caption>Normal and suppressed transition control time</caption><thead><tr><th scope="col">Call</th><th scope="col">Mean ns</th><th scope="col">Error ± ns</th></tr></thead><tbody>
+<div class="results-panel" data-results-panel="control"><div class="results-heading"><div class="results-heading-copy"><h3>Managed / native transition control</h3><p>2 cases · trivial native function</p></div><div class="panel-tabs" role="tablist" aria-label="Managed / native transition control view"><button type="button" class="panel-tab" role="tab" id="tab-control-graph" aria-controls="panel-control-graph" aria-selected="true" data-tab-target="graph">Graph</button><button type="button" class="panel-tab" role="tab" id="tab-control-table" aria-controls="panel-control-table" aria-selected="false" tabindex="-1" data-tab-target="table">Table</button></div></div><div class="panel-graph" id="panel-control-graph" role="tabpanel" aria-labelledby="tab-control-graph" data-tab-panel="graph"></div><div class="table-scroll" id="panel-control-table" role="tabpanel" aria-labelledby="tab-control-table" data-tab-panel="table" hidden><table><caption>Normal and suppressed transition control time</caption><thead><tr><th scope="col">Call</th><th scope="col">Mean ns</th><th scope="col">Error ± ns</th></tr></thead><tbody>
 <tr><th scope="row">Normal</th><td>3.271</td><td>0.001</td></tr>
 <tr><th scope="row">Suppressed</th><td>1.505</td><td>0.000</td></tr>
 </tbody></table></div></div>
