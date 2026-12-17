@@ -2,6 +2,9 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+#if NET10_0_OR_GREATER
+using System.Text;
+#endif
 using System.Text.RegularExpressions;
 
 namespace Tedd;
@@ -131,6 +134,15 @@ internal static partial class WildcardEngine
         if (behavior == 3) return false;
         int length = pattern.Length;
         if (input.Length != length && !(input.Length > 0 && input.Length - 1 == length && input[input.Length - 1] == '\n')) return true;
+#if NET10_0_OR_GREATER
+        if (!clock.HasBudget)
+        {
+            ReadOnlySpan<char> inputSpan = input.AsSpan(0, length);
+            ReadOnlySpan<char> patternSpan = pattern.AsSpan();
+            if (Ascii.EqualsIgnoreCase(inputSpan, patternSpan)) { result = true; return true; }
+            return Ascii.IsValid(patternSpan) && Ascii.IsValid(inputSpan);
+        }
+#endif
         for (int i = 0; i < length; i++)
         {
             clock.Check();
@@ -371,6 +383,8 @@ internal static partial class WildcardEngine
             _started = _budget == 0 ? 0 : Stopwatch.GetTimestamp();
             _checks = 0;
         }
+
+        internal bool HasBudget => _budget != 0;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void Check()
