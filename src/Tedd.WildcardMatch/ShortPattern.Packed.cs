@@ -79,13 +79,18 @@ internal sealed partial class ShortPattern
         {
             // Overlapping first/last four-unit reads cover precisely 4–7 units.
             // The upper half maps lane i to input index i + length - 8.
-            Vector128<ushort> data = Vector128.Create(ReadWord(input, 0), ReadWord(input, length - 4)).AsUInt16();
+            ref char textRef = ref MemoryMarshal.GetReference(input);
+            ulong w0 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<char, byte>(ref textRef));
+            ulong w1 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<char, byte>(ref Unsafe.Add(ref textRef, (nuint)(length - 4))));
+            Vector128<ushort> data = Vector128.Create(w0, w1).AsUInt16();
             uint bits = Vector128.Equals(data, Vector128.Create((ushort)_packedTail)).AsByte().ExtractMostSignificantBits();
+            if (bits == 0) return false;
             int slot = (31 - BitOperations.LeadingZeroCount(bits)) >> 1;
             int tail = slot >= 4 ? slot + length - 8 : slot;
             int last = tail - _packedLength;
+            ulong packedMask = _packedMask, packedValue = _packedValue;
             for (int i = 0; i <= last; i++)
-                if ((ReadWord(input, i) & _packedMask) == _packedValue)
+                if ((Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<char, byte>(ref Unsafe.Add(ref textRef, (nuint)i))) & packedMask) == packedValue)
                     return _singleline || !Vector128.EqualsAny(data, Vector128.Create((ushort)'\n'));
             return false;
         }
@@ -99,11 +104,20 @@ internal sealed partial class ShortPattern
         if (length <= _packedLength) return false;
         int finalTail = input.Slice(0, length).LastIndexOf(_packedTail);
         int finalStart = finalTail - _packedLength;
+        if (finalStart < 0) return false;
+        ulong packedMask = _packedMask, packedValue = _packedValue;
         // A successful first segment must finish before the rightmost tail.
         // Width >= 3 plus the tail proves i + 4 <= length for every word read.
-        for (int i = 0; i <= finalStart; i++)
-            if ((ReadWord(input, i) & _packedMask) == _packedValue)
+#if NET10_0_OR_GREATER
+        ref char textRef = ref MemoryMarshal.GetReference(input);
+        for (nuint i = 0; i <= (nuint)finalStart; i++)
+            if ((Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<char, byte>(ref Unsafe.Add(ref textRef, i))) & packedMask) == packedValue)
                 return _singleline || input.Slice(0, length).IndexOf('\n') < 0;
+#else
+        for (int i = 0; i <= finalStart; i++)
+            if ((ReadWord(input, i) & packedMask) == packedValue)
+                return _singleline || input.Slice(0, length).IndexOf('\n') < 0;
+#endif
         return false;
     }
 }
