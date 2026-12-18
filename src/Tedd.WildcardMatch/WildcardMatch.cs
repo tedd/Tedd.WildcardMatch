@@ -192,7 +192,7 @@ public unsafe class WildcardMatch
         // Bind the fallback once; common direct paths remain visible to callers
         // that inline IsMatch, without inlining the full option engine.
 #if NET10_0_OR_GREATER
-        bool asciiIgnoreCase = (_caseBehavior != 0 && _caseBehavior != 3)
+        bool asciiIgnoreCase = (_caseBehavior == 1 || _caseBehavior == 2)
             && timeout == WildcardEngine.InfiniteTimeout && ((int)options & 0x802) == 0
             && Ascii.IsValid(_matchPattern.AsSpan());
         bool asciiIgnoreCaseLiteral = asciiIgnoreCase && _literal;
