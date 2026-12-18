@@ -4,6 +4,10 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Text;
+#if NET10_0_OR_GREATER
+using System.Numerics;
+using System.Runtime.Intrinsics.X86;
+#endif
 
 namespace Tedd;
 
@@ -178,13 +182,41 @@ public sealed unsafe class WildcardSet
 #if NET10_0_OR_GREATER
         if (input.Length <= 256)
         {
-            Span<byte> asciiBuf = stackalloc byte[256];
-            if (Ascii.FromUtf16(input, asciiBuf, out int written) == OperationStatus.Done)
-                return TryMatch(asciiBuf.Slice(0, written), out patternId);
+            Span<byte> buf = stackalloc byte[256];
+            if (_asciiIgnoreCase && !_singleline && !_anyContainsLf)
+            {
+                if (GeneralPatternIndex.TryUtf16ToFoldedAscii(input, buf))
+                    return TryMatchPreFoldedAscii(buf.Slice(0, input.Length), out patternId);
+            }
+            else if (Ascii.FromUtf16(input, buf, out int written) == OperationStatus.Done)
+            {
+                return TryMatch(buf.Slice(0, written), out patternId);
+            }
         }
 #endif
 
         return TryMatchUtf16Fallback(input, out patternId);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryMatchPreFoldedAscii(ReadOnlySpan<byte> folded, out int patternId)
+    {
+        ReadOnlySpan<byte> window = folded.Length > 0 && folded[folded.Length - 1] == (byte)'\n'
+            ? folded.Slice(0, folded.Length - 1)
+            : folded;
+
+        SlabArena arena = _arena!;
+        if (_exact != null && _exact.TryMatch<OrdinalCasePolicy>(arena, window, out patternId))
+            return true;
+        if (_suffix != null && _suffix.TryMatch<ReverseDirection, OrdinalCasePolicy, DefaultLinePolicy>(arena, window, out patternId))
+            return true;
+        if (_prefix != null && _prefix.TryMatch<ForwardDirection, OrdinalCasePolicy, DefaultLinePolicy>(arena, window, out patternId))
+            return true;
+        if (_general != null)
+            return _general.TryMatchPreFolded(arena, folded, folded, out patternId);
+
+        patternId = -1;
+        return false;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -233,6 +265,864 @@ public sealed unsafe class WildcardSet
         }
 
         return TryMatchSlow(utf8Input, out patternId);
+    }
+
+    /// <summary>
+    /// Matches a batch of strings against this set, writing the matched pattern ID (or -1 if no match)
+    /// into <paramref name="patternIds"/> for each input and returning the total number of matches.
+    /// Amortizes per-call setup, uses single-pass UTF-16 ASCII folding, and prefetches hash slots across inputs.
+    /// </summary>
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    public int TryMatchBatch(ReadOnlySpan<string> inputs, Span<int> patternIds)
+    {
+        int n = inputs.Length;
+        if (patternIds.Length < n)
+            throw new ArgumentException("Destination span is shorter than the input span.", nameof(patternIds));
+        if (n == 0)
+            return 0;
+        if (_count == 0)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                ThrowIfNull(inputs[i], nameof(inputs));
+                patternIds[i] = -1;
+            }
+            return 0;
+        }
+
+        if (_singleline || _anyContainsLf || !_asciiIgnoreCase)
+        {
+            int hits = 0;
+            for (int i = 0; i < n; i++)
+            {
+                string s = inputs[i];
+                ThrowIfNull(s, nameof(inputs));
+                if (TryMatch(s.AsSpan(), out int pid))
+                {
+                    patternIds[i] = pid;
+                    hits++;
+                }
+                else
+                {
+                    patternIds[i] = -1;
+                }
+            }
+            return hits;
+        }
+
+        return TryMatchBatchUtf16AsciiIgnoreCase(inputs, patternIds);
+    }
+
+    /// <summary>
+    /// Matches a batch of UTF-8 byte arrays against this set, writing the matched pattern ID (or -1 if no match)
+    /// into <paramref name="patternIds"/> for each input and returning the total number of matches.
+    /// </summary>
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    public int TryMatchBatch(ReadOnlySpan<byte[]> utf8Inputs, Span<int> patternIds)
+    {
+        int n = utf8Inputs.Length;
+        if (patternIds.Length < n)
+            throw new ArgumentException("Destination span is shorter than the input span.", nameof(patternIds));
+        if (n == 0)
+            return 0;
+        if (_count == 0)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                ThrowIfNull(utf8Inputs[i], nameof(utf8Inputs));
+                patternIds[i] = -1;
+            }
+            return 0;
+        }
+
+        if (_singleline || _anyContainsLf)
+        {
+            int hits = 0;
+            for (int i = 0; i < n; i++)
+            {
+                byte[] b = utf8Inputs[i];
+                ThrowIfNull(b, nameof(utf8Inputs));
+                if (TryMatch(b.AsSpan(), out int pid))
+                {
+                    patternIds[i] = pid;
+                    hits++;
+                }
+                else
+                {
+                    patternIds[i] = -1;
+                }
+            }
+            return hits;
+        }
+
+        if (_asciiIgnoreCase)
+            return TryMatchBatchUtf8ArrayAsciiIgnoreCase(utf8Inputs, patternIds);
+
+        return TryMatchBatchUtf8ArrayOrdinal(utf8Inputs, patternIds);
+    }
+
+    /// <summary>
+    /// Matches a batch of UTF-8 memory slices against this set, writing the matched pattern ID (or -1 if no match)
+    /// into <paramref name="patternIds"/> for each input and returning the total number of matches.
+    /// </summary>
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    public int TryMatchBatch(ReadOnlySpan<ReadOnlyMemory<byte>> utf8Inputs, Span<int> patternIds)
+    {
+        int n = utf8Inputs.Length;
+        if (patternIds.Length < n)
+            throw new ArgumentException("Destination span is shorter than the input span.", nameof(patternIds));
+        if (n == 0)
+            return 0;
+        if (_count == 0)
+        {
+            patternIds.Slice(0, n).Fill(-1);
+            return 0;
+        }
+
+        if (_singleline || _anyContainsLf)
+        {
+            int hits = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (TryMatch(utf8Inputs[i].Span, out int pid))
+                {
+                    patternIds[i] = pid;
+                    hits++;
+                }
+                else
+                {
+                    patternIds[i] = -1;
+                }
+            }
+            return hits;
+        }
+
+        if (_asciiIgnoreCase)
+            return TryMatchBatchUtf8MemoryAsciiIgnoreCase(utf8Inputs, patternIds);
+
+        return TryMatchBatchUtf8MemoryOrdinal(utf8Inputs, patternIds);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private int TryMatchBatchUtf16AsciiIgnoreCase(ReadOnlySpan<string> inputs, Span<int> patternIds)
+    {
+        const int BatchWidth = 8;
+        const int Stride = 256;
+
+        int n = inputs.Length;
+        int matchCount = 0;
+        SlabArena arena = _arena!;
+        ExactHashIndex? exact = _exact;
+        RadixIndex? suffix = _suffix;
+        RadixIndex? prefix = _prefix;
+        GeneralPatternIndex? general = _general;
+
+        Span<byte> batchBuf = stackalloc byte[BatchWidth * Stride];
+        Span<int> lengths = stackalloc int[BatchWidth];
+        Span<int> winLengths = stackalloc int[BatchWidth];
+        Span<ulong> hashes = stackalloc ulong[BatchWidth];
+
+        fixed (byte* exactCtrl = exact?.ControlArray)
+        {
+            int exactMask = exact != null ? exact.Mask : 0;
+
+            for (int baseIdx = 0; baseIdx < n; baseIdx += BatchWidth)
+            {
+                int bCount = n - baseIdx;
+                if (bCount > BatchWidth) bCount = BatchWidth;
+
+                uint activeMask = 0;
+                uint exactActive = 0;
+
+                // Stage 1: Fused UTF-16 -> lowercase ASCII + Exact hash & software prefetch
+                for (int k = 0; k < bCount; k++)
+                {
+                    string s = inputs[baseIdx + k];
+                    ThrowIfNull(s, nameof(inputs));
+                    int len = s.Length;
+                    if (len <= Stride && GeneralPatternIndex.TryUtf16ToFoldedAscii(s.AsSpan(), batchBuf.Slice(k * Stride, Stride)))
+                    {
+                        lengths[k] = len;
+                        int wLen = len > 0 && batchBuf[k * Stride + len - 1] == (byte)'\n' ? len - 1 : len;
+                        winLengths[k] = wLen;
+                        uint bit = 1u << k;
+                        activeMask |= bit;
+
+                        if (exact != null && exact.MatchesLength(wLen))
+                        {
+                            ulong h = ExactHashIndex.HashOrdinalBytes(batchBuf.Slice(k * Stride, wLen));
+                            hashes[k] = h;
+                            exactActive |= bit;
+#if NET10_0_OR_GREATER
+                            if (Sse.IsSupported)
+                                Sse.Prefetch0(exactCtrl + ((int)h & exactMask));
+#endif
+                        }
+                    }
+                    else
+                    {
+                        if (TryMatchUtf16Fallback(s.AsSpan(), out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                        }
+                        else
+                        {
+                            patternIds[baseIdx + k] = -1;
+                        }
+                    }
+                }
+
+                // Stage 2: Exact index probe (prefetched in parallel)
+                if (exactActive != 0)
+                {
+                    uint m = exactActive;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (exact!.TryMatchOrdinalWithHash(arena, batchBuf.Slice(k * Stride, winLengths[k]), hashes[k], out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                // Stage 3: Suffix radix probe
+                if (suffix != null && activeMask != 0)
+                {
+                    uint m = activeMask;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (suffix.TryMatch<ReverseDirection, OrdinalCasePolicy, DefaultLinePolicy>(arena, batchBuf.Slice(k * Stride, winLengths[k]), out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                // Stage 4: Prefix radix probe
+                if (prefix != null && activeMask != 0)
+                {
+                    uint m = activeMask;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (prefix.TryMatch<ForwardDirection, OrdinalCasePolicy, DefaultLinePolicy>(arena, batchBuf.Slice(k * Stride, winLengths[k]), out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                // Stage 5: General quadgram prefilter + verification
+                if (general != null && activeMask != 0)
+                {
+                    uint m = activeMask;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        ReadOnlySpan<byte> folded = batchBuf.Slice(k * Stride, lengths[k]);
+                        if (general.TryMatchPreFolded(arena, folded, folded, out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                // Mark remaining misses as -1
+                while (activeMask != 0)
+                {
+                    int k = TrailingZeroCount32(activeMask);
+                    activeMask &= activeMask - 1;
+                    patternIds[baseIdx + k] = -1;
+                }
+            }
+        }
+
+        return matchCount;
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private int TryMatchBatchUtf8ArrayAsciiIgnoreCase(ReadOnlySpan<byte[]> inputs, Span<int> patternIds)
+    {
+        const int BatchWidth = 8;
+        const int Stride = 256;
+
+        int n = inputs.Length;
+        int matchCount = 0;
+        SlabArena arena = _arena!;
+        ExactHashIndex? exact = _exact;
+        RadixIndex? suffix = _suffix;
+        RadixIndex? prefix = _prefix;
+        GeneralPatternIndex? general = _general;
+
+        Span<byte> batchBuf = stackalloc byte[BatchWidth * Stride];
+        Span<int> lengths = stackalloc int[BatchWidth];
+        Span<int> winLengths = stackalloc int[BatchWidth];
+        Span<ulong> hashes = stackalloc ulong[BatchWidth];
+
+        fixed (byte* exactCtrl = exact?.ControlArray)
+        {
+            int exactMask = exact != null ? exact.Mask : 0;
+
+            for (int baseIdx = 0; baseIdx < n; baseIdx += BatchWidth)
+            {
+                int bCount = n - baseIdx;
+                if (bCount > BatchWidth) bCount = BatchWidth;
+
+                uint activeMask = 0;
+                uint exactActive = 0;
+
+                for (int k = 0; k < bCount; k++)
+                {
+                    byte[] arr = inputs[baseIdx + k];
+                    ThrowIfNull(arr, nameof(inputs));
+                    int len = arr.Length;
+                    if (len <= Stride)
+                    {
+                        if (len > 0)
+                            GeneralPatternIndex.FoldAsciiToBuffer(arr.AsSpan(), batchBuf.Slice(k * Stride, Stride));
+
+                        lengths[k] = len;
+                        int wLen = len > 0 && batchBuf[k * Stride + len - 1] == (byte)'\n' ? len - 1 : len;
+                        winLengths[k] = wLen;
+                        uint bit = 1u << k;
+                        activeMask |= bit;
+
+                        if (exact != null && exact.MatchesLength(wLen))
+                        {
+                            ulong h = ExactHashIndex.HashOrdinalBytes(batchBuf.Slice(k * Stride, wLen));
+                            hashes[k] = h;
+                            exactActive |= bit;
+#if NET10_0_OR_GREATER
+                            if (Sse.IsSupported)
+                                Sse.Prefetch0(exactCtrl + ((int)h & exactMask));
+#endif
+                        }
+                    }
+                    else
+                    {
+                        if (TryMatchSlow(arr.AsSpan(), out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                        }
+                        else
+                        {
+                            patternIds[baseIdx + k] = -1;
+                        }
+                    }
+                }
+
+                if (exactActive != 0)
+                {
+                    uint m = exactActive;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (exact!.TryMatchOrdinalWithHash(arena, batchBuf.Slice(k * Stride, winLengths[k]), hashes[k], out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                if (suffix != null && activeMask != 0)
+                {
+                    uint m = activeMask;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (suffix.TryMatch<ReverseDirection, OrdinalCasePolicy, DefaultLinePolicy>(arena, batchBuf.Slice(k * Stride, winLengths[k]), out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                if (prefix != null && activeMask != 0)
+                {
+                    uint m = activeMask;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (prefix.TryMatch<ForwardDirection, OrdinalCasePolicy, DefaultLinePolicy>(arena, batchBuf.Slice(k * Stride, winLengths[k]), out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                if (general != null && activeMask != 0)
+                {
+                    uint m = activeMask;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (general.TryMatchPreFolded(arena, inputs[baseIdx + k].AsSpan(), batchBuf.Slice(k * Stride, lengths[k]), out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                while (activeMask != 0)
+                {
+                    int k = TrailingZeroCount32(activeMask);
+                    activeMask &= activeMask - 1;
+                    patternIds[baseIdx + k] = -1;
+                }
+            }
+        }
+
+        return matchCount;
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private int TryMatchBatchUtf8ArrayOrdinal(ReadOnlySpan<byte[]> inputs, Span<int> patternIds)
+    {
+        const int BatchWidth = 8;
+
+        int n = inputs.Length;
+        int matchCount = 0;
+        SlabArena arena = _arena!;
+        ExactHashIndex? exact = _exact;
+        RadixIndex? suffix = _suffix;
+        RadixIndex? prefix = _prefix;
+        GeneralPatternIndex? general = _general;
+
+        Span<int> winLengths = stackalloc int[BatchWidth];
+        Span<ulong> hashes = stackalloc ulong[BatchWidth];
+
+        fixed (byte* exactCtrl = exact?.ControlArray)
+        {
+            int exactMask = exact != null ? exact.Mask : 0;
+
+            for (int baseIdx = 0; baseIdx < n; baseIdx += BatchWidth)
+            {
+                int bCount = n - baseIdx;
+                if (bCount > BatchWidth) bCount = BatchWidth;
+
+                uint activeMask = (1u << bCount) - 1u;
+                uint exactActive = 0;
+
+                for (int k = 0; k < bCount; k++)
+                {
+                    byte[] arr = inputs[baseIdx + k];
+                    ThrowIfNull(arr, nameof(inputs));
+                    int len = arr.Length;
+                    int wLen = len > 0 && arr[len - 1] == (byte)'\n' ? len - 1 : len;
+                    winLengths[k] = wLen;
+
+                    if (exact != null && exact.MatchesLength(wLen))
+                    {
+                        ulong h = ExactHashIndex.HashOrdinalBytes(arr.AsSpan(0, wLen));
+                        hashes[k] = h;
+                        exactActive |= 1u << k;
+#if NET10_0_OR_GREATER
+                        if (Sse.IsSupported)
+                            Sse.Prefetch0(exactCtrl + ((int)h & exactMask));
+#endif
+                    }
+                }
+
+                if (exactActive != 0)
+                {
+                    uint m = exactActive;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (exact!.TryMatchOrdinalWithHash(arena, inputs[baseIdx + k].AsSpan(0, winLengths[k]), hashes[k], out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                if (suffix != null && activeMask != 0)
+                {
+                    uint m = activeMask;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (suffix.TryMatch<ReverseDirection, OrdinalCasePolicy, DefaultLinePolicy>(arena, inputs[baseIdx + k].AsSpan(0, winLengths[k]), out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                if (prefix != null && activeMask != 0)
+                {
+                    uint m = activeMask;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (prefix.TryMatch<ForwardDirection, OrdinalCasePolicy, DefaultLinePolicy>(arena, inputs[baseIdx + k].AsSpan(0, winLengths[k]), out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                if (general != null && activeMask != 0)
+                {
+                    uint m = activeMask;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (general.TryMatch<OrdinalCasePolicy>(arena, inputs[baseIdx + k].AsSpan(), out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                while (activeMask != 0)
+                {
+                    int k = TrailingZeroCount32(activeMask);
+                    activeMask &= activeMask - 1;
+                    patternIds[baseIdx + k] = -1;
+                }
+            }
+        }
+
+        return matchCount;
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private int TryMatchBatchUtf8MemoryAsciiIgnoreCase(ReadOnlySpan<ReadOnlyMemory<byte>> inputs, Span<int> patternIds)
+    {
+        const int BatchWidth = 8;
+        const int Stride = 256;
+
+        int n = inputs.Length;
+        int matchCount = 0;
+        SlabArena arena = _arena!;
+        ExactHashIndex? exact = _exact;
+        RadixIndex? suffix = _suffix;
+        RadixIndex? prefix = _prefix;
+        GeneralPatternIndex? general = _general;
+
+        Span<byte> batchBuf = stackalloc byte[BatchWidth * Stride];
+        Span<int> lengths = stackalloc int[BatchWidth];
+        Span<int> winLengths = stackalloc int[BatchWidth];
+        Span<ulong> hashes = stackalloc ulong[BatchWidth];
+
+        fixed (byte* exactCtrl = exact?.ControlArray)
+        {
+            int exactMask = exact != null ? exact.Mask : 0;
+
+            for (int baseIdx = 0; baseIdx < n; baseIdx += BatchWidth)
+            {
+                int bCount = n - baseIdx;
+                if (bCount > BatchWidth) bCount = BatchWidth;
+
+                uint activeMask = 0;
+                uint exactActive = 0;
+
+                for (int k = 0; k < bCount; k++)
+                {
+                    ReadOnlySpan<byte> span = inputs[baseIdx + k].Span;
+                    int len = span.Length;
+                    if (len <= Stride)
+                    {
+                        if (len > 0)
+                            GeneralPatternIndex.FoldAsciiToBuffer(span, batchBuf.Slice(k * Stride, Stride));
+
+                        lengths[k] = len;
+                        int wLen = len > 0 && batchBuf[k * Stride + len - 1] == (byte)'\n' ? len - 1 : len;
+                        winLengths[k] = wLen;
+                        uint bit = 1u << k;
+                        activeMask |= bit;
+
+                        if (exact != null && exact.MatchesLength(wLen))
+                        {
+                            ulong h = ExactHashIndex.HashOrdinalBytes(batchBuf.Slice(k * Stride, wLen));
+                            hashes[k] = h;
+                            exactActive |= bit;
+#if NET10_0_OR_GREATER
+                            if (Sse.IsSupported)
+                                Sse.Prefetch0(exactCtrl + ((int)h & exactMask));
+#endif
+                        }
+                    }
+                    else
+                    {
+                        if (TryMatchSlow(span, out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                        }
+                        else
+                        {
+                            patternIds[baseIdx + k] = -1;
+                        }
+                    }
+                }
+
+                if (exactActive != 0)
+                {
+                    uint m = exactActive;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (exact!.TryMatchOrdinalWithHash(arena, batchBuf.Slice(k * Stride, winLengths[k]), hashes[k], out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                if (suffix != null && activeMask != 0)
+                {
+                    uint m = activeMask;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (suffix.TryMatch<ReverseDirection, OrdinalCasePolicy, DefaultLinePolicy>(arena, batchBuf.Slice(k * Stride, winLengths[k]), out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                if (prefix != null && activeMask != 0)
+                {
+                    uint m = activeMask;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (prefix.TryMatch<ForwardDirection, OrdinalCasePolicy, DefaultLinePolicy>(arena, batchBuf.Slice(k * Stride, winLengths[k]), out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                if (general != null && activeMask != 0)
+                {
+                    uint m = activeMask;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (general.TryMatchPreFolded(arena, inputs[baseIdx + k].Span, batchBuf.Slice(k * Stride, lengths[k]), out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                while (activeMask != 0)
+                {
+                    int k = TrailingZeroCount32(activeMask);
+                    activeMask &= activeMask - 1;
+                    patternIds[baseIdx + k] = -1;
+                }
+            }
+        }
+
+        return matchCount;
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    private int TryMatchBatchUtf8MemoryOrdinal(ReadOnlySpan<ReadOnlyMemory<byte>> inputs, Span<int> patternIds)
+    {
+        const int BatchWidth = 8;
+
+        int n = inputs.Length;
+        int matchCount = 0;
+        SlabArena arena = _arena!;
+        ExactHashIndex? exact = _exact;
+        RadixIndex? suffix = _suffix;
+        RadixIndex? prefix = _prefix;
+        GeneralPatternIndex? general = _general;
+
+        Span<int> winLengths = stackalloc int[BatchWidth];
+        Span<ulong> hashes = stackalloc ulong[BatchWidth];
+
+        fixed (byte* exactCtrl = exact?.ControlArray)
+        {
+            int exactMask = exact != null ? exact.Mask : 0;
+
+            for (int baseIdx = 0; baseIdx < n; baseIdx += BatchWidth)
+            {
+                int bCount = n - baseIdx;
+                if (bCount > BatchWidth) bCount = BatchWidth;
+
+                uint activeMask = (1u << bCount) - 1u;
+                uint exactActive = 0;
+
+                for (int k = 0; k < bCount; k++)
+                {
+                    ReadOnlySpan<byte> span = inputs[baseIdx + k].Span;
+                    int len = span.Length;
+                    int wLen = len > 0 && span[len - 1] == (byte)'\n' ? len - 1 : len;
+                    winLengths[k] = wLen;
+
+                    if (exact != null && exact.MatchesLength(wLen))
+                    {
+                        ulong h = ExactHashIndex.HashOrdinalBytes(span.Slice(0, wLen));
+                        hashes[k] = h;
+                        exactActive |= 1u << k;
+#if NET10_0_OR_GREATER
+                        if (Sse.IsSupported)
+                            Sse.Prefetch0(exactCtrl + ((int)h & exactMask));
+#endif
+                    }
+                }
+
+                if (exactActive != 0)
+                {
+                    uint m = exactActive;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (exact!.TryMatchOrdinalWithHash(arena, inputs[baseIdx + k].Span.Slice(0, winLengths[k]), hashes[k], out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                if (suffix != null && activeMask != 0)
+                {
+                    uint m = activeMask;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (suffix.TryMatch<ReverseDirection, OrdinalCasePolicy, DefaultLinePolicy>(arena, inputs[baseIdx + k].Span.Slice(0, winLengths[k]), out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                if (prefix != null && activeMask != 0)
+                {
+                    uint m = activeMask;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (prefix.TryMatch<ForwardDirection, OrdinalCasePolicy, DefaultLinePolicy>(arena, inputs[baseIdx + k].Span.Slice(0, winLengths[k]), out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                if (general != null && activeMask != 0)
+                {
+                    uint m = activeMask;
+                    while (m != 0)
+                    {
+                        int k = TrailingZeroCount32(m);
+                        m &= m - 1;
+                        if (general.TryMatch<OrdinalCasePolicy>(arena, inputs[baseIdx + k].Span, out int pid))
+                        {
+                            patternIds[baseIdx + k] = pid;
+                            matchCount++;
+                            activeMask &= ~(1u << k);
+                        }
+                    }
+                }
+
+                while (activeMask != 0)
+                {
+                    int k = TrailingZeroCount32(activeMask);
+                    activeMask &= activeMask - 1;
+                    patternIds[baseIdx + k] = -1;
+                }
+            }
+        }
+
+        return matchCount;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int TrailingZeroCount32(uint value)
+    {
+#if NET10_0_OR_GREATER
+        return BitOperations.TrailingZeroCount(value);
+#else
+        int c = 0;
+        while ((value & 1u) == 0) { value >>= 1; c++; }
+        return c;
+#endif
     }
 
 #if NET10_0_OR_GREATER

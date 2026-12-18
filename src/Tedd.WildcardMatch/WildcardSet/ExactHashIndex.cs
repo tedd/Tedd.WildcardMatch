@@ -391,6 +391,74 @@ internal sealed class ExactHashIndex
         return Mix64(h);
     }
 
+    internal byte[] ControlArray => _control;
+    internal int Mask => _mask;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool MatchesLength(int len) =>
+        (uint)(len - _minLength) <= (uint)(_maxLength - _minLength) && (len >= 64 || (_lengthMask & (1UL << len)) != 0);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryMatchOrdinalWithHash(SlabArena arena, ReadOnlySpan<byte> input, ulong hash, out int patternId)
+    {
+        int len = input.Length;
+        byte h2 = (byte)(0x80u | ((uint)(hash >> 57) & 0x7Fu));
+        int mask = _mask;
+        int slot = (int)hash & mask;
+        byte[] control = _control;
+        Entry[] entries = _entries;
+
+#if NET10_0_OR_GREATER
+        Vector128<byte> needle = Vector128.Create(h2);
+        Vector128<byte> empty = Vector128<byte>.Zero;
+        ref byte ctrlRef = ref MemoryMarshal.GetArrayDataReference(control);
+        ref Entry entryRef = ref MemoryMarshal.GetArrayDataReference(entries);
+        while (true)
+        {
+            Vector128<byte> group = Vector128.LoadUnsafe(ref ctrlRef, (nuint)slot);
+            uint matches = Vector128.Equals(group, needle).ExtractMostSignificantBits();
+            while (matches != 0)
+            {
+                int bit = BitOperations.TrailingZeroCount(matches);
+                int idx = (slot + bit) & mask;
+                ref readonly Entry e = ref Unsafe.Add(ref entryRef, (nuint)idx);
+                if (e.Length == len && (len == 0 || input.SequenceEqual(arena.GetSpan(e.ArenaAddr, len))))
+                {
+                    patternId = e.PatternId;
+                    return true;
+                }
+                matches &= matches - 1;
+            }
+            if (Vector128.Equals(group, empty).ExtractMostSignificantBits() != 0)
+            {
+                patternId = -1;
+                return false;
+            }
+            slot = (slot + 16) & mask;
+        }
+#else
+        while (true)
+        {
+            byte c = control[slot];
+            if (c == EmptyCtrl)
+            {
+                patternId = -1;
+                return false;
+            }
+            if (c == h2)
+            {
+                ref readonly Entry e = ref entries[slot];
+                if (e.Length == len && (len == 0 || input.SequenceEqual(arena.GetSpan(e.ArenaAddr, len))))
+                {
+                    patternId = e.PatternId;
+                    return true;
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+#endif
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryMatch<TCase>(SlabArena arena, ReadOnlySpan<byte> input, out int patternId)
         where TCase : struct, ICasePolicy

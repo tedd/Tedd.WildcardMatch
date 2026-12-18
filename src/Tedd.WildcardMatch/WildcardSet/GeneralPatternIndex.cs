@@ -79,6 +79,8 @@ internal sealed class GeneralPatternIndex
     // 4-byte rarest-anchor tier (primary fast path for patterns with any literal run >= 4 bytes)
     private readonly ulong[]? _quadBitset;
     private readonly uint _quadBitMask;
+    private readonly ulong[]? _quadTier2;
+    private readonly uint _quadTier2Mask;
     private readonly QuadBucket[]? _quadTable;
     private readonly uint _quadTableMask;
     private readonly int[]? _quadPostings;
@@ -102,6 +104,8 @@ internal sealed class GeneralPatternIndex
         PatternRecord[] records,
         ulong[]? quadBitset,
         uint quadBitMask,
+        ulong[]? quadTier2,
+        uint quadTier2Mask,
         QuadBucket[]? quadTable,
         uint quadTableMask,
         int[]? quadPostings,
@@ -119,6 +123,8 @@ internal sealed class GeneralPatternIndex
         _records = records;
         _quadBitset = quadBitset;
         _quadBitMask = quadBitMask;
+        _quadTier2 = quadTier2;
+        _quadTier2Mask = quadTier2Mask;
         _quadTable = quadTable;
         _quadTableMask = quadTableMask;
         _quadPostings = quadPostings;
@@ -338,9 +344,11 @@ internal sealed class GeneralPatternIndex
                 }
             }
 
-            // Build 4-byte quadgram table & L1 occupancy bitset (single probe per item via cached chosenSlots!).
+            // Build 4-byte quadgram table & L1 occupancy bitset (+ L2 Tier-2 filter for large pattern sets >= 24k).
             ulong[]? quadBitset = null;
             uint quadBitMask = 0;
+            ulong[]? quadTier2 = null;
+            uint quadTier2Mask = 0;
             QuadBucket[]? quadTable = null;
             uint quadTableMask = 0;
             int[]? quadPostings = null;
@@ -383,11 +391,19 @@ internal sealed class GeneralPatternIndex
                     }
                 }
 
-                // Prefix-sum bucket starts and populate L1 occupancy bitset
+                // Prefix-sum bucket starts and populate L1 occupancy bitset (+ L2 Tier-2 blocked 2-bit filter when >= 24k distinct quads)
                 int bitCount = 4096;
                 while (bitCount < 262144 && bitCount < distinctQuads * 8) bitCount <<= 1;
                 quadBitMask = (uint)(bitCount - 1);
                 quadBitset = new ulong[bitCount >> 6];
+
+                if (distinctQuads >= 24576)
+                {
+                    int tier2Words = 8192;
+                    while (tier2Words < 32768 && tier2Words * 4 < distinctQuads) tier2Words <<= 1;
+                    quadTier2Mask = (uint)(tier2Words - 1);
+                    quadTier2 = new ulong[tier2Words];
+                }
 
                 int running = 0;
                 for (int s = 0; s < tableCap; s++)
@@ -401,6 +417,13 @@ internal sealed class GeneralPatternIndex
 
                         uint bh = MixQuad(b.Key) & quadBitMask;
                         quadBitset[bh >> 6] |= 1UL << (int)(bh & 63);
+
+                        if (quadTier2 != null)
+                        {
+                            uint h2 = MixQuad2(b.Key);
+                            uint w2 = (h2 >> 12) & quadTier2Mask;
+                            quadTier2[w2] |= (1UL << (int)(h2 & 63)) | (1UL << (int)((h2 >> 6) & 63));
+                        }
                     }
                 }
 
@@ -485,6 +508,8 @@ internal sealed class GeneralPatternIndex
                 records,
                 quadBitset,
                 quadBitMask,
+                quadTier2,
+                quadTier2Mask,
                 quadTable,
                 quadTableMask,
                 quadPostings,
@@ -660,10 +685,72 @@ internal sealed class GeneralPatternIndex
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint MixQuad2(uint key)
+    {
+        uint h = key * 0x85EBCA6Bu;
+        return h ^ (h >> 16);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint TableHash(uint mixed) => mixed ^ (mixed >> 13);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static int HashBigram(byte b0, byte b1) => (((b0 * 257) ^ (b1 * 31)) + (b0 << 4)) & BigramMask;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool TryUtf16ToFoldedAscii(ReadOnlySpan<char> src, Span<byte> dst)
+    {
+        int len = src.Length;
+#if NET10_0_OR_GREATER
+        ref ushort s = ref Unsafe.As<char, ushort>(ref MemoryMarshal.GetReference(src));
+        ref byte d = ref MemoryMarshal.GetReference(dst);
+        nuint i = 0;
+        nuint n = (nuint)len;
+
+        if (Vector128.IsHardwareAccelerated && n >= 16)
+        {
+            Vector128<ushort> nonAsciiMask = Vector128.Create((ushort)0xFF80);
+            Vector128<byte> upperA = Vector128.Create((byte)'A');
+            Vector128<byte> range25 = Vector128.Create((byte)25);
+            Vector128<byte> bit20 = Vector128.Create((byte)0x20);
+            nuint last = n - 16;
+            while (i < last)
+            {
+                Vector128<ushort> lo = Vector128.LoadUnsafe(ref s, i);
+                Vector128<ushort> hi = Vector128.LoadUnsafe(ref s, i + 8);
+                if (((lo | hi) & nonAsciiMask) != Vector128<ushort>.Zero)
+                    return false;
+                Vector128<byte> v = Vector128.Narrow(lo, hi);
+                Vector128<byte> mask = Vector128.LessThanOrEqual(v - upperA, range25);
+                Vector128.StoreUnsafe(v | (mask & bit20), ref d, i);
+                i += 16;
+            }
+            Vector128<ushort> loLast = Vector128.LoadUnsafe(ref s, last);
+            Vector128<ushort> hiLast = Vector128.LoadUnsafe(ref s, last + 8);
+            if (((loLast | hiLast) & nonAsciiMask) != Vector128<ushort>.Zero)
+                return false;
+            Vector128<byte> vLast = Vector128.Narrow(loLast, hiLast);
+            Vector128<byte> mLast = Vector128.LessThanOrEqual(vLast - upperA, range25);
+            Vector128.StoreUnsafe(vLast | (mLast & bit20), ref d, last);
+            return true;
+        }
+        for (; i < n; i++)
+        {
+            ushort c = Unsafe.Add(ref s, i);
+            if (c > 0x7Fu) return false;
+            Unsafe.Add(ref d, i) = (uint)(c - 'A') <= 25u ? (byte)(c | 0x20) : (byte)c;
+        }
+        return true;
+#else
+        for (int i = 0; i < len; i++)
+        {
+            char c = src[i];
+            if (c > 0x7F) return false;
+            dst[i] = (uint)(c - 'A') <= 25u ? (byte)(c | 0x20) : (byte)c;
+        }
+        return true;
+#endif
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static void FoldAsciiToBuffer(ReadOnlySpan<byte> src, Span<byte> dst)
@@ -1002,13 +1089,34 @@ internal sealed class GeneralPatternIndex
     [MethodImpl(MethodImplOptions.NoInlining)]
     private bool ProbeQuadBucket(SlabArena arena, ReadOnlySpan<byte> originalInput, uint key, uint mixedHash, ref int asciiState, out int patternId)
     {
+        ulong[]? tier2 = _quadTier2;
+        if (tier2 != null)
+        {
+            uint h2 = MixQuad2(key);
+            uint w2 = (h2 >> 12) & _quadTier2Mask;
+            ulong mask2 = (1UL << (int)(h2 & 63)) | (1UL << (int)((h2 >> 6) & 63));
+#if NET10_0_OR_GREATER
+            if ((Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tier2), (nuint)w2) & mask2) != mask2)
+#else
+            if ((tier2[w2] & mask2) != mask2)
+#endif
+            {
+                patternId = -1;
+                return false;
+            }
+        }
+
         QuadBucket[] table = _quadTable!;
         uint tableMask = _quadTableMask;
         uint slot = TableHash(mixedHash) & tableMask;
 
         while (true)
         {
+#if NET10_0_OR_GREATER
+            ref readonly QuadBucket bucket = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(table), (nuint)slot);
+#else
             ref readonly QuadBucket bucket = ref table[slot];
+#endif
             int count = bucket.Count;
             if (count == 0)
             {
@@ -1203,6 +1311,20 @@ internal sealed class GeneralPatternIndex
         ref HashSet<uint>? seenOverflow,
         ref SpanMatchCollector collector)
     {
+        ulong[]? tier2 = _quadTier2;
+        if (tier2 != null)
+        {
+            uint h2 = MixQuad2(key);
+            uint w2 = (h2 >> 12) & _quadTier2Mask;
+            ulong mask2 = (1UL << (int)(h2 & 63)) | (1UL << (int)((h2 >> 6) & 63));
+#if NET10_0_OR_GREATER
+            if ((Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tier2), (nuint)w2) & mask2) != mask2)
+#else
+            if ((tier2[w2] & mask2) != mask2)
+#endif
+                return;
+        }
+
         QuadBucket[] table = _quadTable!;
         uint tableMask = _quadTableMask;
         uint slot = TableHash(mixedHash) & tableMask;

@@ -740,4 +740,126 @@ public class WildcardSetTest
         Assert.False(set.IsMatch("www.google.com"u8));
         Assert.False(set.IsMatch("ads-99999.tracker.com"u8));
     }
+
+    // -------------------------------------------------------------------------
+    // 10. TryMatchBatch & Adaptive Tier-2 Quadgram Filter Tests
+    // -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(WildcardOptions.None)]
+    [InlineData(WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant)]
+    [InlineData(WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant | WildcardOptions.Singleline)]
+    public void TryMatchBatch_MatchesSingleItemParity_AllOverloadsAndOptions(WildcardOptions options)
+    {
+        string[] patterns =
+        [
+            "exact.example.com",
+            "*.suffix-rule.net",
+            "prefix-rule.*",
+            "*mid-token*tail.org",
+            "café-*.no",
+            new string('a', 300) + "*end"
+        ];
+        WildcardSet set = WildcardSet.Create(patterns, options);
+
+        string[] inputs =
+        [
+            "exact.example.com",
+            "EXACT.EXAMPLE.COM",
+            "sub.SUFFIX-RULE.net",
+            "prefix-rule.anything.io",
+            "xx-MID-TOKEN-yy-TAIL.org",
+            "café-oslo.no",
+            "CAFÉ-OSLO.NO",
+            new string('A', 300) + "xyzend",
+            "exact.example.com\n",
+            "no-match-at-all.dev",
+            ""
+        ];
+
+        byte[][] utf8Arrays = new byte[inputs.Length][];
+        ReadOnlyMemory<byte>[] utf8Mems = new ReadOnlyMemory<byte>[inputs.Length];
+        int[] expectedIds = new int[inputs.Length];
+        int expectedHits = 0;
+
+        for (int i = 0; i < inputs.Length; i++)
+        {
+            utf8Arrays[i] = Utf8(inputs[i]);
+            utf8Mems[i] = utf8Arrays[i];
+            if (set.TryMatch(inputs[i], out int pid))
+            {
+                expectedIds[i] = pid;
+                expectedHits++;
+            }
+            else
+            {
+                expectedIds[i] = -1;
+            }
+        }
+
+        int[] strIds = new int[inputs.Length];
+        int strHits = set.TryMatchBatch(inputs, strIds);
+        Assert.Equal(expectedHits, strHits);
+        Assert.Equal(expectedIds, strIds);
+
+        int[] arrIds = new int[inputs.Length];
+        int arrHits = set.TryMatchBatch(utf8Arrays, arrIds);
+        Assert.Equal(expectedHits, arrHits);
+        Assert.Equal(expectedIds, arrIds);
+
+        int[] memIds = new int[inputs.Length];
+        int memHits = set.TryMatchBatch(utf8Mems, memIds);
+        Assert.Equal(expectedHits, memHits);
+        Assert.Equal(expectedIds, memIds);
+    }
+
+    [Fact]
+    public void TryMatchBatch_EdgeCasesAndValidation()
+    {
+        WildcardSet empty = WildcardSet.Create(Array.Empty<string>(), WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant);
+        int[] ids = [99, 99];
+        Assert.Equal(0, empty.TryMatchBatch(["a", "b"], ids));
+        Assert.Equal([-1, -1], ids);
+        Assert.Equal(0, empty.TryMatchBatch(ReadOnlySpan<string>.Empty, Span<int>.Empty));
+
+        WildcardSet set = WildcardSet.Create(["foo*"], WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant);
+        Assert.Throws<ArgumentException>(() => set.TryMatchBatch(["foo", "bar"], new int[1]));
+        Assert.Throws<ArgumentException>(() => set.TryMatchBatch([Utf8("foo"), Utf8("bar")], new int[1]));
+        Assert.Throws<ArgumentException>(() => set.TryMatchBatch(new ReadOnlyMemory<byte>[] { Utf8("foo"), Utf8("bar") }, new int[1]));
+        Assert.Throws<ArgumentNullException>(() => set.TryMatchBatch(new string[] { "foo", null! }, new int[2]));
+        Assert.Throws<ArgumentNullException>(() => set.TryMatchBatch(new byte[][] { Utf8("foo"), null! }, new int[2]));
+    }
+
+    [Fact]
+    public void GeneralPatternIndex_Tier2Filter_30kPatternsParity()
+    {
+        var patterns = new string[30_000];
+        for (int i = 0; i < patterns.Length; i++)
+            patterns[i] = $"*tok{i:D5}-mid*.example.com";
+
+        WildcardSet set = WildcardSet.Create(patterns, WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant);
+
+        string[] queries =
+        [
+            "a.TOK00000-MID.z.example.com",
+            "a.tok14999-mid.z.example.com",
+            "a.TOK29999-MID.z.example.com",
+            "a.tok99999-mid.z.example.com",
+            "unrelated.domain.org"
+        ];
+
+        int[] batchIds = new int[queries.Length];
+        int hits = set.TryMatchBatch(queries, batchIds);
+        Assert.Equal(3, hits);
+        Assert.Equal(0, batchIds[0]);
+        Assert.Equal(14999, batchIds[1]);
+        Assert.Equal(29999, batchIds[2]);
+        Assert.Equal(-1, batchIds[3]);
+        Assert.Equal(-1, batchIds[4]);
+
+        int[] all = new int[4];
+        int allCount = set.MatchAll("a.TOK14999-MID.z.example.com", all);
+        Assert.Equal(1, allCount);
+        Assert.Equal(14999, all[0]);
+    }
 }
