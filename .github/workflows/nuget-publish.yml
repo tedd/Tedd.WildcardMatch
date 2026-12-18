@@ -2,9 +2,9 @@ name: Build, test and publish NuGet
 
 on:
   push:
-    branches: [main, deploy]
+    branches: [deploy]
   pull_request:
-    branches: [main, deploy]
+    branches: [deploy]
   workflow_dispatch:
 
 permissions:
