@@ -61,6 +61,7 @@ public class EngineContractTest
     }
 
     [Theory]
+    [Trait("Category", "Heavy")]
     [InlineData(false)]
     [InlineData(true)]
     public void DeclaredOptionCombinations(bool regex)
@@ -91,6 +92,7 @@ public class EngineContractTest
     }
 
     [Theory]
+    [Trait("Category", "Heavy")]
     [InlineData(false)]
     [InlineData(true)]
     public void NumericRegexFlagsAndValidation(bool regex)

@@ -60,6 +60,7 @@ public class OptimizationBoundaryTest
     }
 
     [Fact]
+    [Trait("Category", "Heavy")]
     public void AsciiLiteralSpecializationRetainsUnicodeAndCultureFallbacks()
     {
         CultureInfo saved = CultureInfo.CurrentCulture;

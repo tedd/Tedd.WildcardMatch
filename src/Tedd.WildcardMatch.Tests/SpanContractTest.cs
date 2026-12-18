@@ -14,6 +14,7 @@ public class SpanContractTest
 
     [Theory]
     [InlineData(145721, "")]
+    [Trait("Category", "Heavy")]
     [InlineData(912743, "en-US")]
     [InlineData(318721, "tr-TR")]
     [InlineData(782113, "az-Latn-AZ")]

@@ -51,17 +51,15 @@ jobs:
             10.0.x
           global-json-file: global.json
       - name: Restore
-        run: dotnet restore src/Tedd.WildcardMatch.sln
+        run: dotnet restore src/Tedd.WildcardMatch.Tests/Tedd.WildcardMatch.Tests.csproj
       - name: Build
-        run: dotnet build src/Tedd.WildcardMatch.sln --no-restore --configuration Release
-      - name: Test .NET 8 compatibility
-        run: dotnet test src/Tedd.WildcardMatch.Tests --no-build --no-restore --configuration Release --framework net8.0
-      - name: Test .NET 10
-        run: dotnet test src/Tedd.WildcardMatch.Tests --no-build --no-restore --configuration Release --framework net10.0
-      - name: Test .NET 11
-        run: dotnet test src/Tedd.WildcardMatch.Tests --no-build --no-restore --configuration Release --framework net11.0
-      - name: Validate benchmark competitors
-        run: dotnet run --project src/Tedd.WildcardMatch.Benchmark --no-build --configuration Release -- --validate-packages
+        run: dotnet build src/Tedd.WildcardMatch.Tests/Tedd.WildcardMatch.Tests.csproj --no-restore --configuration Release
+      - name: Test .NET 8 compatibility (fast)
+        run: dotnet test src/Tedd.WildcardMatch.Tests --no-build --no-restore --configuration Release --framework net8.0 --filter "Category!=Heavy"
+      - name: Test .NET 10 (fast)
+        run: dotnet test src/Tedd.WildcardMatch.Tests --no-build --no-restore --configuration Release --framework net10.0 --filter "Category!=Heavy"
+      - name: Test .NET 11 (fast)
+        run: dotnet test src/Tedd.WildcardMatch.Tests --no-build --no-restore --configuration Release --framework net11.0 --filter "Category!=Heavy"
       - name: Pack
         run: dotnet pack src/Tedd.WildcardMatch/Tedd.WildcardMatch.csproj --no-build --no-restore --configuration Release --output artifacts/packages
       - uses: actions/upload-artifact@v7

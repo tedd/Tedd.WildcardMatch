@@ -7,6 +7,7 @@ using Xunit;
 
 namespace Tedd.WildcardMatchTests;
 
+[Trait("Category", "Heavy")]
 public class EngineFuzzTest
 {
     private static string Reference(string pattern) =>

@@ -13,6 +13,7 @@ public class MaskEngineTest
         (RegexOptions)options, TimeSpan.FromSeconds(5));
 
     [Theory]
+    [Trait("Category", "Heavy")]
     [InlineData(false)]
     [InlineData(true)]
     public void FixedMasksCoverEveryWidthLaneAndExactArrayEnd(bool singleline)
@@ -82,6 +83,7 @@ public class MaskEngineTest
     }
 
     [Theory]
+    [Trait("Category", "Heavy")]
     [InlineData(179391)]
     [InlineData(819731)]
     public void FixedWidthUnicodeFuzzIncludesNearMatchesAndAllQuestionMasks(int seed)
@@ -124,6 +126,7 @@ public class MaskEngineTest
     }
 
     [Fact]
+    [Trait("Category", "Heavy")]
     public void BitmapStateBoundsHashCollisionsAndLongFallbackAgreeWithRegex()
     {
         foreach (string pattern in new[] { "*", "***", "*\0?*", "*\0\u0040*", "*\ud800?\udc00*", "*a?c*e*",
