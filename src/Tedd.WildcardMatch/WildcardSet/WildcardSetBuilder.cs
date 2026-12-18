@@ -341,6 +341,9 @@ public sealed class WildcardSetBuilder
 
                 int offset = start;
                 int localId = 0;
+                bool chunkIsAscii = caseBehavior == 0 || IsAsciiFast(new ReadOnlySpan<byte>(pBuf + start, end - start));
+                bool cannotContainLf = delimiter == (byte)'\n';
+
                 while (offset < end)
                 {
                     ReadOnlySpan<byte> rem = new ReadOnlySpan<byte>(pBuf + offset, end - offset);
@@ -362,7 +365,7 @@ public sealed class WildcardSetBuilder
                         sliceLen--;
 
                     ReadOnlySpan<byte> raw = sliceLen == 0 ? ReadOnlySpan<byte>.Empty : new ReadOnlySpan<byte>(pBuf + offset, sliceLen);
-                    ClassifyPattern(raw, (uint)offset, localId, caseBehavior, canUseFastBuckets, options, ref bucket);
+                    ClassifyPattern(raw, (uint)offset, localId, caseBehavior, canUseFastBuckets, chunkIsAscii, cannotContainLf, options, ref bucket);
                     localId++;
                     offset = nextOffset;
                 }
@@ -520,17 +523,22 @@ public sealed class WildcardSetBuilder
                         string p = patCopy[s + i];
                         int charLen = p.Length;
                         int written = 0;
+                        bool knownAscii = true;
                         if (charLen > 0)
                         {
 #if NET10_0_OR_GREATER
                             if (System.Text.Ascii.FromUtf16(p.AsSpan(), new Span<byte>(pBuf + pos, charLen), out written) != OperationStatus.Done)
+                            {
                                 written = Encoding.UTF8.GetBytes(p.AsSpan(), new Span<byte>(pBuf + pos, charLen * 3));
+                                knownAscii = false;
+                            }
 #else
                             written = Encoding.UTF8.GetBytes(p.AsSpan(), new Span<byte>(pBuf + pos, charLen * 3));
+                            knownAscii = caseBehavior == 0;
 #endif
                         }
                         ReadOnlySpan<byte> raw = written == 0 ? ReadOnlySpan<byte>.Empty : new ReadOnlySpan<byte>(pBuf + pos, written);
-                        ClassifyPattern(raw, (uint)pos, i, caseBehavior, canUseFastBuckets, options, ref bucket);
+                        ClassifyPattern(raw, (uint)pos, i, caseBehavior, canUseFastBuckets, knownAscii, cannotContainLf: false, options, ref bucket);
                         pos += written;
                     }
 
@@ -557,56 +565,71 @@ public sealed class WildcardSetBuilder
         int localId,
         int caseBehavior,
         bool canUseFastBuckets,
+        bool knownAscii,
+        bool cannotContainLf,
         WildcardOptions options,
         ref ChunkBucket bucket)
     {
-        if (!canUseFastBuckets || (caseBehavior != 0 && !IsAsciiFast(raw)))
+        if (!canUseFastBuckets || (caseBehavior != 0 && !knownAscii && !IsAsciiFast(raw)))
         {
-            if (raw.IndexOf((byte)'\n') >= 0) bucket.AnyContainsLf = true;
+            if (!cannotContainLf && raw.IndexOf((byte)'\n') >= 0) bucket.AnyContainsLf = true;
             bucket.UnicodeFallback ??= new List<(int, WildcardMatch)>();
             string decoded = raw.IsEmpty ? string.Empty : Encoding.UTF8.GetString(raw);
             bucket.UnicodeFallback.Add((localId, new WildcardMatch(decoded, options)));
             return;
         }
 
-#if NET10_0_OR_GREATER
-        int firstSpecial = raw.IndexOfAny(s_specialBytes);
-        if (firstSpecial < 0)
-        {
-            bucket.Exact.Add((srcAddr, raw.Length, localId));
-            bucket.ExactBytes += raw.Length;
-            return;
-        }
-
         int firstWild;
-        if (raw[firstSpecial] == (byte)'\n')
+        if (cannotContainLf)
         {
-            bucket.AnyContainsLf = true;
-            firstWild = raw.Slice(firstSpecial + 1).IndexOfAny((byte)'*', (byte)'?');
+            firstWild = raw.IndexOfAny((byte)'*', (byte)'?');
             if (firstWild < 0)
             {
                 bucket.Exact.Add((srcAddr, raw.Length, localId));
                 bucket.ExactBytes += raw.Length;
                 return;
             }
-            firstWild += firstSpecial + 1;
         }
         else
         {
-            firstWild = firstSpecial;
-            if (!bucket.AnyContainsLf && raw.Slice(firstSpecial + 1).IndexOf((byte)'\n') >= 0)
+#if NET10_0_OR_GREATER
+            int firstSpecial = raw.IndexOfAny(s_specialBytes);
+            if (firstSpecial < 0)
+            {
+                bucket.Exact.Add((srcAddr, raw.Length, localId));
+                bucket.ExactBytes += raw.Length;
+                return;
+            }
+
+            if (raw[firstSpecial] == (byte)'\n')
+            {
                 bucket.AnyContainsLf = true;
-        }
+                firstWild = raw.Slice(firstSpecial + 1).IndexOfAny((byte)'*', (byte)'?');
+                if (firstWild < 0)
+                {
+                    bucket.Exact.Add((srcAddr, raw.Length, localId));
+                    bucket.ExactBytes += raw.Length;
+                    return;
+                }
+                firstWild += firstSpecial + 1;
+            }
+            else
+            {
+                firstWild = firstSpecial;
+                if (!bucket.AnyContainsLf && raw.Slice(firstSpecial + 1).IndexOf((byte)'\n') >= 0)
+                    bucket.AnyContainsLf = true;
+            }
 #else
-        if (!bucket.AnyContainsLf && raw.IndexOf((byte)'\n') >= 0) bucket.AnyContainsLf = true;
-        int firstWild = raw.IndexOfAny((byte)'*', (byte)'?');
-        if (firstWild < 0)
-        {
-            bucket.Exact.Add((srcAddr, raw.Length, localId));
-            bucket.ExactBytes += raw.Length;
-            return;
-        }
+            if (!bucket.AnyContainsLf && raw.IndexOf((byte)'\n') >= 0) bucket.AnyContainsLf = true;
+            firstWild = raw.IndexOfAny((byte)'*', (byte)'?');
+            if (firstWild < 0)
+            {
+                bucket.Exact.Add((srcAddr, raw.Length, localId));
+                bucket.ExactBytes += raw.Length;
+                return;
+            }
 #endif
+        }
 
         bool hasQuestion = raw[firstWild] == (byte)'?' || raw.Slice(firstWild + 1).IndexOf((byte)'?') >= 0;
         if (!hasQuestion)
@@ -804,7 +827,7 @@ public sealed class WildcardSetBuilder
             // Sample frequencies ONLY from PrefixSuffix and General (only when needed).
             if (totalPs > 0)
             {
-                int stride = totalPs > 2048 ? (totalPs >> 11) : 1;
+                int stride = totalPs > 2048 ? ((totalPs >> 11) | 1) : 1;
                 for (int i = 0; i < totalPs; i += stride)
                 {
                     var (srcAddr, pOff, pLen, sOff, sLen, _) = psArr![i];
@@ -862,21 +885,32 @@ public sealed class WildcardSetBuilder
 
             if (totalGen > 0)
             {
-                int stride = totalGen > 2048 ? (totalGen >> 11) : 1;
-                for (int i = 0; i < totalGen; i += stride)
-                {
-                    var (srcAddr, len, _, _) = genPendingArr![i];
-                    RecordLiteralRunFrequencies(source.GetSpan(srcAddr, 0, len), foldAscii, ref bigramFreq, ref unigramFreq);
-                }
-
+                // GeneralPatternIndex uses 4-byte quadgrams for any pattern with a >=4-byte literal run,
+                // so SelectRarestAnchor (2-byte/1-byte fallback) can short-circuit immediately on any >=4-byte run!
+                int numGenChunks = Math.Min(Environment.ProcessorCount, Math.Max(2, (totalGen + 511) >> 9));
+                int genChunkSize = (totalGen + numGenChunks - 1) / numGenChunks;
+                int actualGenChunks = (totalGen + genChunkSize - 1) / genChunkSize;
                 int[]? bf = bigramFreq;
                 int[]? uf = unigramFreq;
-                Parallel.For(0, totalGen, i =>
+
+                Parallel.For(0, actualGenChunks, c =>
                 {
-                    var (srcAddr, len, pid, minLen) = genPendingArr![i];
-                    ReadOnlySpan<byte> raw = source.GetSpan(srcAddr, 0, len);
-                    SelectRarestAnchor(raw, foldAscii, bf, uf, out byte anchorLen, out byte a0, out byte a1);
-                    genItemsArr![i] = new GeneralPatternIndex.BuildItem(srcAddr, len, pid, minLen, anchorLen, a0, a1);
+                    int s = c * genChunkSize;
+                    int e = Math.Min(totalGen, s + genChunkSize);
+                    for (int i = s; i < e; i++)
+                    {
+                        var (srcAddr, len, pid, minLen) = genPendingArr![i];
+                        ReadOnlySpan<byte> raw = source.GetSpan(srcAddr, 0, len);
+                        if (HasFourByteLiteralRun(raw))
+                        {
+                            genItemsArr![i] = new GeneralPatternIndex.BuildItem(srcAddr, len, pid, minLen, 0, 0, 0);
+                        }
+                        else
+                        {
+                            SelectRarestAnchor(raw, foldAscii, bf, uf, out byte anchorLen, out byte a0, out byte a1);
+                            genItemsArr![i] = new GeneralPatternIndex.BuildItem(srcAddr, len, pid, minLen, anchorLen, a0, a1);
+                        }
+                    }
                 });
             }
 
@@ -1378,6 +1412,21 @@ public sealed class WildcardSetBuilder
             anchorLen = 1;
             anchor0 = bestU0;
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool HasFourByteLiteralRun(ReadOnlySpan<byte> pattern)
+    {
+        int runStart = 0;
+        int len = pattern.Length;
+        while (runStart + 4 <= len)
+        {
+            int rel = pattern.Slice(runStart).IndexOfAny((byte)'*', (byte)'?');
+            int runEnd = rel < 0 ? len : runStart + rel;
+            if (runEnd - runStart >= 4) return true;
+            runStart = runEnd + 1;
+        }
+        return false;
     }
 
     private static int ComputeMinByteLength(ReadOnlySpan<byte> pattern)
