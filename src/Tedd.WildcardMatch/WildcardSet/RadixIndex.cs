@@ -159,7 +159,8 @@ internal sealed class RadixIndex
         KeyEntry[] scratch = ArrayPool<KeyEntry>.Shared.Rent(n);
         FlatNode[] nodes = ArrayPool<FlatNode>.Shared.Rent(maxNodes);
         ChildEdge[] edges = ArrayPool<ChildEdge>.Shared.Rent(maxNodes);
-        BfsWork[] queue = ArrayPool<BfsWork>.Shared.Rent(maxNodes);
+        BfsWork[] stack = ArrayPool<BfsWork>.Shared.Rent(maxNodes);
+        int[] bfsOrder = ArrayPool<int>.Shared.Rent(maxNodes);
 
         try
         {
@@ -186,20 +187,19 @@ internal sealed class RadixIndex
                 keyPos += len;
             }
 
-            // Step 2: BFS MSD-radix partitioning directly into FlatNode[] in BFS order.
+            // Step 2: L1-resident DFS MSD-radix partitioning into FlatNode[].
             Span<int> counts = stackalloc int[256];
             counts.Clear();
             Span<int> offsets = stackalloc int[256];
 
             int nodeCount = 1;
             int edgeCount = 0;
-            int qHead = 0;
-            int qTail = 0;
-            queue[qTail++] = new BfsWork(0, 0, n, 0);
+            int sp = 0;
+            stack[sp++] = new BfsWork(0, 0, n, 0);
 
-            while (qHead < qTail)
+            while (sp > 0)
             {
-                BfsWork w = queue[qHead++];
+                BfsWork w = stack[--sp];
                 int start = w.Start;
                 int end = w.End;
                 int depth = w.Depth;
@@ -215,147 +215,177 @@ internal sealed class RadixIndex
                     continue;
                 }
 
-                // Compute longest common prefix across entries[start..end] starting at depth.
+                // Compute longest common prefix across entries[start..end] with 3-point early-shrink.
                 ref readonly KeyEntry e0 = ref entries[start];
                 int lcp = e0.KeyLen - depth;
                 int refOff = e0.KeyOffset + depth;
                 if (lcp > 0)
                 {
-                    for (int i = start + 1; i < end; i++)
+                    // Probe last and middle elements first to shrink lcp (usually to 0) in 2 checks.
+                    lcp = ShrinkLcp(keyBuf, refOff, lcp, in entries[end - 1], depth);
+                    if (lcp > 0 && count > 2)
+                        lcp = ShrinkLcp(keyBuf, refOff, lcp, in entries[start + (count >> 1)], depth);
+                    if (lcp > 0)
                     {
-                        ref readonly KeyEntry ei = ref entries[i];
-                        int rem = ei.KeyLen - depth;
-                        if (rem < lcp) lcp = rem;
-                        if (lcp == 0) break;
-
-                        int curOff = ei.KeyOffset + depth;
-#if NET10_0_OR_GREATER
-                        lcp = keyBuf.AsSpan(refOff, lcp).CommonPrefixLength(keyBuf.AsSpan(curOff, lcp));
-#else
-                        int k = 0;
-                        while (k < lcp && keyBuf[refOff + k] == keyBuf[curOff + k]) k++;
-                        lcp = k;
-#endif
-                        if (lcp == 0) break;
+                        for (int i = start + 1; i < end - 1; i++)
+                        {
+                            lcp = ShrinkLcp(keyBuf, refOff, lcp, in entries[i], depth);
+                            if (lcp == 0) break;
+                        }
                     }
                 }
 
                 int nextDepth = depth + lcp;
-
-                // Separate terminals (KeyLen == nextDepth) to entries[start..termEnd) and non-terminals to scratch[0..nonTermCount).
                 int termWrite = start;
                 int nonTermCount = 0;
                 int wildcardCount = 0;
                 int verifyCount = 0;
-
-                for (int i = start; i < end; i++)
-                {
-                    KeyEntry ei = entries[i];
-                    if (ei.KeyLen == nextDepth)
-                    {
-                        entries[termWrite++] = ei;
-                        if (ei.OtherLen == 0) wildcardCount++;
-                        else verifyCount++;
-                    }
-                    else
-                    {
-                        scratch[nonTermCount++] = ei;
-                    }
-                }
-
                 int edgeStart = edgeCount;
                 int childCount = 0;
 
-                if (nonTermCount == 1)
+                if (count <= 16)
                 {
-                    entries[termWrite] = scratch[0];
-                    byte b = keyBuf[scratch[0].KeyOffset + nextDepth];
-                    int childIdx = nodeCount++;
-                    edges[edgeCount++] = new ChildEdge(b, childIdx);
-                    queue[qTail++] = new BfsWork(childIdx, termWrite, termWrite + 1, nextDepth + 1);
-                    childCount = 1;
-                }
-                else if (nonTermCount > 1 && nonTermCount <= 16)
-                {
-                    // Small fanout: copy back and insertion-sort by branch byte (no 256-bin histogram).
-                    for (int i = 0; i < nonTermCount; i++)
+                    // Small range: separate terminals, insertion-sort non-terminals by branch byte (no 256-bin histogram).
+                    for (int i = start; i < end; i++)
                     {
-                        KeyEntry cur = scratch[i];
-                        byte curByte = keyBuf[cur.KeyOffset + nextDepth];
-                        int j = i - 1;
-                        while (j >= 0 && keyBuf[entries[termWrite + j].KeyOffset + nextDepth] > curByte)
+                        KeyEntry ei = entries[i];
+                        if (ei.KeyLen == nextDepth)
                         {
-                            entries[termWrite + j + 1] = entries[termWrite + j];
-                            j--;
+                            entries[termWrite++] = ei;
+                            if (ei.OtherLen == 0) wildcardCount++;
+                            else verifyCount++;
                         }
-                        entries[termWrite + j + 1] = cur;
+                        else
+                        {
+                            scratch[nonTermCount++] = ei;
+                        }
                     }
 
-                    int pos = termWrite;
-                    while (pos < end)
+                    if (nonTermCount == 1)
                     {
-                        byte b = keyBuf[entries[pos].KeyOffset + nextDepth];
-                        int runEnd = pos + 1;
-                        while (runEnd < end && keyBuf[entries[runEnd].KeyOffset + nextDepth] == b)
-                            runEnd++;
-
+                        entries[termWrite] = scratch[0];
+                        byte b = keyBuf[scratch[0].KeyOffset + nextDepth];
                         int childIdx = nodeCount++;
                         edges[edgeCount++] = new ChildEdge(b, childIdx);
-                        queue[qTail++] = new BfsWork(childIdx, pos, runEnd, nextDepth + 1);
-                        childCount++;
-                        pos = runEnd;
+                        stack[sp++] = new BfsWork(childIdx, termWrite, termWrite + 1, nextDepth + 1);
+                        childCount = 1;
+                    }
+                    else if (nonTermCount > 1)
+                    {
+                        for (int i = 0; i < nonTermCount; i++)
+                        {
+                            KeyEntry cur = scratch[i];
+                            byte curByte = keyBuf[cur.KeyOffset + nextDepth];
+                            int j = i - 1;
+                            while (j >= 0 && keyBuf[entries[termWrite + j].KeyOffset + nextDepth] > curByte)
+                            {
+                                entries[termWrite + j + 1] = entries[termWrite + j];
+                                j--;
+                            }
+                            entries[termWrite + j + 1] = cur;
+                        }
+
+                        int pos = termWrite;
+                        while (pos < end)
+                        {
+                            byte b = keyBuf[entries[pos].KeyOffset + nextDepth];
+                            int runEnd = pos + 1;
+                            while (runEnd < end && keyBuf[entries[runEnd].KeyOffset + nextDepth] == b)
+                                runEnd++;
+
+                            int childIdx = nodeCount++;
+                            edges[edgeCount++] = new ChildEdge(b, childIdx);
+                            stack[sp++] = new BfsWork(childIdx, pos, runEnd, nextDepth + 1);
+                            childCount++;
+                            pos = runEnd;
+                        }
                     }
                 }
-                else if (nonTermCount > 16)
+                else
                 {
-                    // Large fanout: single-pass 256-way counting sort from scratch directly into entries[termWrite..end).
+                    // Large range: FUSED terminal separation + 256-way histogram counting in a single pass.
                     int minByte = 255;
                     int maxByte = 0;
-                    for (int i = 0; i < nonTermCount; i++)
+                    for (int i = start; i < end; i++)
                     {
-                        int b = keyBuf[scratch[i].KeyOffset + nextDepth];
-                        counts[b]++;
-                        if (b < minByte) minByte = b;
-                        if (b > maxByte) maxByte = b;
-                    }
-
-                    int running = termWrite;
-                    for (int b = minByte; b <= maxByte; b++)
-                    {
-                        int c = counts[b];
-                        if (c > 0)
+                        KeyEntry ei = entries[i];
+                        if (ei.KeyLen == nextDepth)
                         {
-                            offsets[b] = running;
-                            int childIdx = nodeCount++;
-                            edges[edgeCount++] = new ChildEdge((byte)b, childIdx);
-                            queue[qTail++] = new BfsWork(childIdx, running, running + c, nextDepth + 1);
-                            childCount++;
-                            running += c;
-                            counts[b] = 0;
+                            entries[termWrite++] = ei;
+                            if (ei.OtherLen == 0) wildcardCount++;
+                            else verifyCount++;
+                        }
+                        else
+                        {
+                            int b = keyBuf[ei.KeyOffset + nextDepth];
+                            counts[b]++;
+                            if (b < minByte) minByte = b;
+                            if (b > maxByte) maxByte = b;
+                            scratch[nonTermCount++] = ei;
                         }
                     }
 
-                    for (int i = 0; i < nonTermCount; i++)
+                    if (nonTermCount == 1)
                     {
-                        KeyEntry ei = scratch[i];
-                        int b = keyBuf[ei.KeyOffset + nextDepth];
-                        entries[offsets[b]++] = ei;
+                        counts[minByte] = 0;
+                        entries[termWrite] = scratch[0];
+                        int childIdx = nodeCount++;
+                        edges[edgeCount++] = new ChildEdge((byte)minByte, childIdx);
+                        stack[sp++] = new BfsWork(childIdx, termWrite, termWrite + 1, nextDepth + 1);
+                        childCount = 1;
+                    }
+                    else if (nonTermCount > 1)
+                    {
+                        int running = termWrite;
+                        for (int b = minByte; b <= maxByte; b++)
+                        {
+                            int c = counts[b];
+                            if (c > 0)
+                            {
+                                offsets[b] = running;
+                                int childIdx = nodeCount++;
+                                edges[edgeCount++] = new ChildEdge((byte)b, childIdx);
+                                stack[sp++] = new BfsWork(childIdx, running, running + c, nextDepth + 1);
+                                childCount++;
+                                running += c;
+                                counts[b] = 0;
+                            }
+                        }
+
+                        for (int i = 0; i < nonTermCount; i++)
+                        {
+                            KeyEntry ei = scratch[i];
+                            int b = keyBuf[ei.KeyOffset + nextDepth];
+                            entries[offsets[b]++] = ei;
+                        }
                     }
                 }
 
                 nodes[w.NodeIdx] = new FlatNode(refOff, lcp, start, wildcardCount, verifyCount, edgeStart, childCount);
             }
 
-            // Pass 1: allocate every node's arena address up front (already in BFS order).
-            for (int i = 0; i < nodeCount; i++)
+            // Compute BFS emission order over FlatNode[] so upper hot levels stay contiguous in L1/L2 during lookup.
+            int bfsHead = 0;
+            int bfsTail = 0;
+            bfsOrder[bfsTail++] = 0;
+            while (bfsHead < bfsTail)
             {
-                nodes[i].AllocatedAddr = arena.Allocate(nodes[i].SerializedSize, out _);
+                int idx = bfsOrder[bfsHead++];
+                ref FlatNode node = ref nodes[idx];
+                node.AllocatedAddr = arena.Allocate(node.SerializedSize, out _);
+                int cc = node.ChildCount;
+                if (cc > 0)
+                {
+                    int es = node.EdgeStart;
+                    for (int j = 0; j < cc; j++)
+                        bfsOrder[bfsTail++] = edges[es + j].ChildNodeIdx;
+                }
             }
 
-            // Pass 2: serialize every node into its allocated arena span.
-            for (int i = 0; i < nodeCount; i++)
+            // Serialize every node into its allocated arena span in BFS order.
+            for (int i = 0; i < bfsTail; i++)
             {
-                ref readonly FlatNode node = ref nodes[i];
+                ref readonly FlatNode node = ref nodes[bfsOrder[i]];
                 SerializeFlatNode(in node, keyBuf, entries, nodes, edges, arena.GetWritableSpan(node.AllocatedAddr, node.SerializedSize));
             }
 
@@ -368,36 +398,129 @@ internal sealed class RadixIndex
             ArrayPool<KeyEntry>.Shared.Return(scratch);
             ArrayPool<FlatNode>.Shared.Return(nodes);
             ArrayPool<ChildEdge>.Shared.Return(edges);
-            ArrayPool<BfsWork>.Shared.Return(queue);
+            ArrayPool<BfsWork>.Shared.Return(stack);
+            ArrayPool<int>.Shared.Return(bfsOrder);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ShrinkLcp(byte[] keyBuf, int refOff, int lcp, in KeyEntry ei, int depth)
+    {
+        int rem = ei.KeyLen - depth;
+        if (rem < lcp) lcp = rem;
+        if (lcp == 0) return 0;
+
+        int curOff = ei.KeyOffset + depth;
+        if (keyBuf[refOff] != keyBuf[curOff]) return 0;
+        if (lcp == 1) return 1;
+
+#if NET10_0_OR_GREATER
+        return keyBuf.AsSpan(refOff, lcp).CommonPrefixLength(keyBuf.AsSpan(curOff, lcp));
+#else
+        int k = 1;
+        while (k < lcp && keyBuf[refOff + k] == keyBuf[curOff + k]) k++;
+        return k;
+#endif
     }
 
     private static void NormalizeKeyInto(ReadOnlySpan<byte> raw, Span<byte> dst, bool reversed, bool asciiIgnoreCase)
     {
+        int len = raw.Length;
         if (reversed)
         {
-            int last = raw.Length - 1;
+            int last = len - 1;
             if (asciiIgnoreCase)
             {
-                for (int i = 0; i < raw.Length; i++)
+#if NET10_0_OR_GREATER
+                int i = 0;
+                if (Vector128.IsHardwareAccelerated && len >= 16)
+                {
+                    Vector128<byte> vA = Vector128.Create((byte)'A');
+                    Vector128<byte> v25 = Vector128.Create((byte)25);
+                    Vector128<byte> v20 = Vector128.Create((byte)0x20);
+                    Vector128<byte> revMask = Vector128.Create((byte)15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+                    ref byte srcRef = ref MemoryMarshal.GetReference(raw);
+                    ref byte dstRef = ref MemoryMarshal.GetReference(dst);
+                    int end = len - 16;
+                    while (i <= end)
+                    {
+                        Vector128<byte> v = Vector128.LoadUnsafe(ref srcRef, (nuint)(len - 16 - i));
+                        Vector128<byte> isUpper = Vector128.LessThanOrEqual(v - vA, v25);
+                        Vector128<byte> folded = v | (isUpper & v20);
+                        Vector128.Shuffle(folded, revMask).StoreUnsafe(ref dstRef, (nuint)i);
+                        i += 16;
+                    }
+                }
+                for (; i < len; i++)
                 {
                     byte c = raw[last - i];
                     dst[i] = (uint)(c - 'A') <= 25u ? (byte)(c | 0x20) : c;
                 }
+#else
+                for (int i = 0; i < len; i++)
+                {
+                    byte c = raw[last - i];
+                    dst[i] = (uint)(c - 'A') <= 25u ? (byte)(c | 0x20) : c;
+                }
+#endif
             }
             else
             {
-                for (int i = 0; i < raw.Length; i++)
+#if NET10_0_OR_GREATER
+                int i = 0;
+                if (Vector128.IsHardwareAccelerated && len >= 16)
+                {
+                    Vector128<byte> revMask = Vector128.Create((byte)15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+                    ref byte srcRef = ref MemoryMarshal.GetReference(raw);
+                    ref byte dstRef = ref MemoryMarshal.GetReference(dst);
+                    int end = len - 16;
+                    while (i <= end)
+                    {
+                        Vector128<byte> v = Vector128.LoadUnsafe(ref srcRef, (nuint)(len - 16 - i));
+                        Vector128.Shuffle(v, revMask).StoreUnsafe(ref dstRef, (nuint)i);
+                        i += 16;
+                    }
+                }
+                for (; i < len; i++)
                     dst[i] = raw[last - i];
+#else
+                for (int i = 0; i < len; i++)
+                    dst[i] = raw[last - i];
+#endif
             }
         }
         else if (asciiIgnoreCase)
         {
-            for (int i = 0; i < raw.Length; i++)
+#if NET10_0_OR_GREATER
+            int i = 0;
+            if (Vector128.IsHardwareAccelerated && len >= 16)
+            {
+                Vector128<byte> vA = Vector128.Create((byte)'A');
+                Vector128<byte> v25 = Vector128.Create((byte)25);
+                Vector128<byte> v20 = Vector128.Create((byte)0x20);
+                ref byte srcRef = ref MemoryMarshal.GetReference(raw);
+                ref byte dstRef = ref MemoryMarshal.GetReference(dst);
+                int end = len - 16;
+                while (i <= end)
+                {
+                    Vector128<byte> v = Vector128.LoadUnsafe(ref srcRef, (nuint)i);
+                    Vector128<byte> isUpper = Vector128.LessThanOrEqual(v - vA, v25);
+                    (v | (isUpper & v20)).StoreUnsafe(ref dstRef, (nuint)i);
+                    i += 16;
+                }
+            }
+            for (; i < len; i++)
             {
                 byte c = raw[i];
                 dst[i] = (uint)(c - 'A') <= 25u ? (byte)(c | 0x20) : c;
             }
+#else
+            for (int i = 0; i < len; i++)
+            {
+                byte c = raw[i];
+                dst[i] = (uint)(c - 'A') <= 25u ? (byte)(c | 0x20) : c;
+            }
+#endif
         }
         else
         {
