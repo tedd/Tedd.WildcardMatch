@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 #if NET10_0_OR_GREATER
 using System.Numerics;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 #endif
 
 namespace Tedd;
@@ -286,10 +287,51 @@ internal sealed class ExactHashIndex
     internal static ulong HashOrdinalBytes(ReadOnlySpan<byte> data)
     {
         int len = data.Length;
-        ulong h = HashMul1 ^ ((ulong)(uint)len * HashMul2);
 
 #if NET10_0_OR_GREATER
         ref byte p = ref MemoryMarshal.GetReference(data);
+        if (Sse42.X64.IsSupported)
+        {
+            ulong c0 = (uint)len;
+            ulong c1 = 0x9E3779B1UL ^ (uint)len;
+            if (len >= 16)
+            {
+                nuint i = 0;
+                nuint last16 = (nuint)(len - 16);
+                while (i < last16)
+                {
+                    c0 = Sse42.X64.Crc32(c0, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p, i)));
+                    c1 = Sse42.X64.Crc32(c1, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p, i + 8)));
+                    i += 16;
+                }
+                c0 = Sse42.X64.Crc32(c0, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p, last16)));
+                c1 = Sse42.X64.Crc32(c1, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p, last16 + 8)));
+                return Mix64(c0 | (c1 << 32));
+            }
+            if (len >= 8)
+            {
+                c0 = Sse42.X64.Crc32(c0, Unsafe.ReadUnaligned<ulong>(ref p));
+                c1 = Sse42.X64.Crc32(c1, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p, (nuint)(len - 8))));
+                return Mix64(c0 | (c1 << 32));
+            }
+            if (len >= 4)
+            {
+                c0 = Sse42.Crc32((uint)c0, Unsafe.ReadUnaligned<uint>(ref p));
+                c1 = Sse42.Crc32((uint)c1, Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref p, (nuint)(len - 4))));
+                return Mix64(c0 | (c1 << 32));
+            }
+            if (len > 0)
+            {
+                uint v = p;
+                if (len >= 2) v |= (uint)Unsafe.Add(ref p, 1) << 8;
+                if (len == 3) v |= (uint)Unsafe.Add(ref p, 2) << 16;
+                c0 = Sse42.Crc32((uint)c0, v);
+                c1 = Sse42.Crc32((uint)c1, v ^ 0x517CC1B7u);
+            }
+            return Mix64(c0 | (c1 << 32));
+        }
+
+        ulong h = HashMul1 ^ ((ulong)(uint)len * HashMul2);
         if (len >= 8)
         {
             nuint i = 0;
@@ -318,6 +360,7 @@ internal sealed class ExactHashIndex
         }
         return Mix64(h);
 #else
+        ulong h = HashMul1 ^ ((ulong)(uint)len * HashMul2);
         if (len >= 8)
         {
             int i = 0;
@@ -371,24 +414,17 @@ internal sealed class ExactHashIndex
             return HashOrdinalBytes(folded.Slice(0, len));
         }
 
-        // Exact same chunking as HashOrdinalBytes, folding each 8-byte chunk on stack.
-        Span<byte> chunkBuf = stackalloc byte[8];
-        ulong h = HashMul1 ^ ((ulong)(uint)len * HashMul2);
-        int i = 0;
-        int last = len - 8;
-        while (i < last)
+        byte[] rented = ArrayPool<byte>.Shared.Rent(len);
+        try
         {
-            GeneralPatternIndex.FoldAsciiToBuffer(data.Slice(i, 8), chunkBuf);
-            ulong chunk = BinaryPrimitives.ReadUInt64LittleEndian(chunkBuf);
-            ulong x = h ^ (chunk * HashMul2);
-            h = ((x << 27) | (x >> 37)) * HashMul1;
-            i += 8;
+            Span<byte> folded = rented.AsSpan(0, len);
+            GeneralPatternIndex.FoldAsciiToBuffer(data, folded);
+            return HashOrdinalBytes(folded);
         }
-        GeneralPatternIndex.FoldAsciiToBuffer(data.Slice(last, 8), chunkBuf);
-        ulong tail = BinaryPrimitives.ReadUInt64LittleEndian(chunkBuf);
-        ulong xt = h ^ (tail * HashMul3);
-        h = ((xt << 27) | (xt >> 37)) * HashMul1;
-        return Mix64(h);
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
     internal byte[] ControlArray => _control;
