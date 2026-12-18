@@ -831,6 +831,64 @@ public class WildcardSetTest
     }
 
     [Fact]
+    public void TryMatchBatchParallel_LargeBatch_MatchesTryMatchExactly()
+    {
+        string[] patterns =
+        [
+            "exact.example.com",
+            "*.blocked.net",
+            "prefix-*",
+            "head-*.tail.org",
+            "*mid-token*end.io"
+        ];
+        WildcardSet set = WildcardSet.Create(patterns, WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant);
+
+        const int n = 1500;
+        var inputs = new string[n];
+        var utf8Arrays = new byte[n][];
+        var utf8Mems = new ReadOnlyMemory<byte>[n];
+        var expectedIds = new int[n];
+        int expectedHits = 0;
+
+        for (int i = 0; i < n; i++)
+        {
+            string s = (i % 6) switch
+            {
+                0 => "EXACT.EXAMPLE.COM",
+                1 => $"sub{i}.BLOCKED.net",
+                2 => $"PREFIX-{i}.test",
+                3 => $"head-{i}.mid.TAIL.org",
+                4 => $"a.MID-TOKEN.{i}.END.io",
+                _ => $"clean-host-{i}.safe.dev"
+            };
+            inputs[i] = s;
+            utf8Arrays[i] = Utf8(s);
+            utf8Mems[i] = utf8Arrays[i];
+            if (set.TryMatch(s, out int pid))
+            {
+                expectedIds[i] = pid;
+                expectedHits++;
+            }
+            else
+            {
+                expectedIds[i] = -1;
+            }
+        }
+
+        int[] strIds = new int[n];
+        Assert.Equal(expectedHits, set.TryMatchBatchParallel(inputs, strIds));
+        Assert.Equal(expectedIds, strIds);
+
+        int[] arrIds = new int[n];
+        Assert.Equal(expectedHits, set.TryMatchBatchParallel(utf8Arrays, arrIds));
+        Assert.Equal(expectedIds, arrIds);
+
+        int[] memIds = new int[n];
+        Assert.Equal(expectedHits, set.TryMatchBatchParallel(utf8Mems, memIds, maxDegreeOfParallelism: 4));
+        Assert.Equal(expectedIds, memIds);
+    }
+
+    [Fact]
     public void GeneralPatternIndex_Tier2Filter_30kPatternsParity()
     {
         var patterns = new string[30_000];

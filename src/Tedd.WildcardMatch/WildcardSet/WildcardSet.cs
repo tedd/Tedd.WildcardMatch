@@ -3,7 +3,10 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 #if NET10_0_OR_GREATER
 using System.Numerics;
 using System.Runtime.Intrinsics.X86;
@@ -407,6 +410,129 @@ public sealed unsafe class WildcardSet
             return TryMatchBatchUtf8MemoryAsciiIgnoreCase(utf8Inputs, patternIds);
 
         return TryMatchBatchUtf8MemoryOrdinal(utf8Inputs, patternIds);
+    }
+
+    /// <summary>
+    /// Matches a batch of strings in parallel across CPU cores using cache-line-aligned query partitions.
+    /// </summary>
+    public int TryMatchBatchParallel(string[] inputs, int[] patternIds, int maxDegreeOfParallelism = -1)
+    {
+        ThrowIfNull(inputs, nameof(inputs));
+        ThrowIfNull(patternIds, nameof(patternIds));
+        int n = inputs.Length;
+        if (patternIds.Length < n)
+            throw new ArgumentException("Destination array is shorter than the input array.", nameof(patternIds));
+        if (n == 0)
+            return 0;
+
+        int dop = maxDegreeOfParallelism > 0 ? maxDegreeOfParallelism : Environment.ProcessorCount;
+        if (dop <= 1 || n < 256 || _count == 0)
+            return TryMatchBatch(inputs.AsSpan(), patternIds.AsSpan());
+
+        // Align chunk size to 16 ints (64-byte cache line) to prevent false sharing on patternIds[].
+        int chunk = ((n + dop - 1) / dop + 15) & ~15;
+        int chunks = (n + chunk - 1) / chunk;
+        int totalMatches = 0;
+
+        try
+        {
+            Parallel.For(0, chunks, new ParallelOptions { MaxDegreeOfParallelism = dop }, c =>
+            {
+                int start = c * chunk;
+                int len = Math.Min(chunk, n - start);
+                int local = TryMatchBatch(inputs.AsSpan(start, len), patternIds.AsSpan(start, len));
+                if (local != 0)
+                    Interlocked.Add(ref totalMatches, local);
+            });
+        }
+        catch (AggregateException ae) when (ae.InnerExceptions.Count == 1)
+        {
+            ExceptionDispatchInfo.Capture(ae.InnerExceptions[0]).Throw();
+        }
+
+        return totalMatches;
+    }
+
+    /// <summary>
+    /// Matches a batch of UTF-8 byte arrays in parallel across CPU cores using cache-line-aligned query partitions.
+    /// </summary>
+    [CLSCompliant(false)]
+    public int TryMatchBatchParallel(byte[][] utf8Inputs, int[] patternIds, int maxDegreeOfParallelism = -1)
+    {
+        ThrowIfNull(utf8Inputs, nameof(utf8Inputs));
+        ThrowIfNull(patternIds, nameof(patternIds));
+        int n = utf8Inputs.Length;
+        if (patternIds.Length < n)
+            throw new ArgumentException("Destination array is shorter than the input array.", nameof(patternIds));
+        if (n == 0)
+            return 0;
+
+        int dop = maxDegreeOfParallelism > 0 ? maxDegreeOfParallelism : Environment.ProcessorCount;
+        if (dop <= 1 || n < 256 || _count == 0)
+            return TryMatchBatch(utf8Inputs.AsSpan(), patternIds.AsSpan());
+
+        int chunk = ((n + dop - 1) / dop + 15) & ~15;
+        int chunks = (n + chunk - 1) / chunk;
+        int totalMatches = 0;
+
+        try
+        {
+            Parallel.For(0, chunks, new ParallelOptions { MaxDegreeOfParallelism = dop }, c =>
+            {
+                int start = c * chunk;
+                int len = Math.Min(chunk, n - start);
+                int local = TryMatchBatch(utf8Inputs.AsSpan(start, len), patternIds.AsSpan(start, len));
+                if (local != 0)
+                    Interlocked.Add(ref totalMatches, local);
+            });
+        }
+        catch (AggregateException ae) when (ae.InnerExceptions.Count == 1)
+        {
+            ExceptionDispatchInfo.Capture(ae.InnerExceptions[0]).Throw();
+        }
+
+        return totalMatches;
+    }
+
+    /// <summary>
+    /// Matches a batch of UTF-8 memory slices in parallel across CPU cores using cache-line-aligned query partitions.
+    /// </summary>
+    [CLSCompliant(false)]
+    public int TryMatchBatchParallel(ReadOnlyMemory<byte>[] utf8Inputs, int[] patternIds, int maxDegreeOfParallelism = -1)
+    {
+        ThrowIfNull(utf8Inputs, nameof(utf8Inputs));
+        ThrowIfNull(patternIds, nameof(patternIds));
+        int n = utf8Inputs.Length;
+        if (patternIds.Length < n)
+            throw new ArgumentException("Destination array is shorter than the input array.", nameof(patternIds));
+        if (n == 0)
+            return 0;
+
+        int dop = maxDegreeOfParallelism > 0 ? maxDegreeOfParallelism : Environment.ProcessorCount;
+        if (dop <= 1 || n < 256 || _count == 0)
+            return TryMatchBatch(utf8Inputs.AsSpan(), patternIds.AsSpan());
+
+        int chunk = ((n + dop - 1) / dop + 15) & ~15;
+        int chunks = (n + chunk - 1) / chunk;
+        int totalMatches = 0;
+
+        try
+        {
+            Parallel.For(0, chunks, new ParallelOptions { MaxDegreeOfParallelism = dop }, c =>
+            {
+                int start = c * chunk;
+                int len = Math.Min(chunk, n - start);
+                int local = TryMatchBatch(utf8Inputs.AsSpan(start, len), patternIds.AsSpan(start, len));
+                if (local != 0)
+                    Interlocked.Add(ref totalMatches, local);
+            });
+        }
+        catch (AggregateException ae) when (ae.InnerExceptions.Count == 1)
+        {
+            ExceptionDispatchInfo.Capture(ae.InnerExceptions[0]).Throw();
+        }
+
+        return totalMatches;
     }
 
 #if NET10_0_OR_GREATER
