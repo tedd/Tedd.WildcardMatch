@@ -391,11 +391,12 @@ internal sealed class GeneralPatternIndex
                     }
                 }
 
-                // Prefix-sum bucket starts and populate L1 occupancy bitset (+ L2 Tier-2 blocked 2-bit filter when >= 24k distinct quads)
+                // Prefix-sum bucket starts and populate L1 2-bit register-blocked Bloom filter (+ L2 Tier-2 filter when >= 24k distinct quads)
                 int bitCount = 4096;
-                while (bitCount < 262144 && bitCount < distinctQuads * 8) bitCount <<= 1;
-                quadBitMask = (uint)(bitCount - 1);
-                quadBitset = new ulong[bitCount >> 6];
+                while (bitCount < 262144 && bitCount < distinctQuads * 16) bitCount <<= 1;
+                int wordCount = bitCount >> 6;
+                quadBitMask = (uint)(wordCount - 1);
+                quadBitset = new ulong[wordCount];
 
                 if (distinctQuads >= 24576)
                 {
@@ -415,8 +416,9 @@ internal sealed class GeneralPatternIndex
                         running += b.Count;
                         b.Count = 0; // Reuse Count as write cursor below
 
-                        uint bh = MixQuad(b.Key) & quadBitMask;
-                        quadBitset[bh >> 6] |= 1UL << (int)(bh & 63);
+                        uint bh = MixQuad(b.Key);
+                        uint bw = (bh >> 12) & quadBitMask;
+                        quadBitset[bw] |= (1UL << (int)(bh & 63)) | (1UL << (int)((bh >> 6) & 63));
 
                         if (quadTier2 != null)
                         {
@@ -1011,15 +1013,15 @@ internal sealed class GeneralPatternIndex
     private bool TryMatchQuad(SlabArena arena, ReadOnlySpan<byte> originalInput, ReadOnlySpan<byte> scanInput, ref int asciiState, out int patternId)
     {
         ulong[] bitset = _quadBitset!;
-        uint bitMask = _quadBitMask;
+        uint wordMask = _quadBitMask;
 #if NET10_0_OR_GREATER
         ref ulong bitRef = ref MemoryMarshal.GetArrayDataReference(bitset);
         ref byte srcRef = ref MemoryMarshal.GetReference(scanInput);
         nuint end = (nuint)(scanInput.Length - 3);
         nuint i = 0;
 
-        // 4-way ILP unrolled scan over 4-byte windows: 1 ulong load (7 useful bytes) + 1 branch per 4 windows.
-        // Re-read q/h only inside the cold hit path so the hot loop has zero stack spills.
+        // 4-way ILP unrolled scan over 4-byte windows with 2-bit register-blocked Bloom filter (1 load/window).
+        // Re-read q/h only inside the cold hit path so the hot loop stays spill-free.
         if (scanInput.Length >= 8)
         {
             nuint unrollEnd = (nuint)(scanInput.Length - 7);
@@ -1027,20 +1029,25 @@ internal sealed class GeneralPatternIndex
             {
                 ulong w = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref srcRef, i));
 
-                uint b0 = MixQuad((uint)w) & bitMask;
-                uint b1 = MixQuad((uint)(w >> 8)) & bitMask;
-                uint b2 = MixQuad((uint)(w >> 16)) & bitMask;
-                uint b3 = MixQuad((uint)(w >> 24)) & bitMask;
+                uint h0 = MixQuad((uint)w);
+                uint h1 = MixQuad((uint)(w >> 8));
+                uint h2 = MixQuad((uint)(w >> 16));
+                uint h3 = MixQuad((uint)(w >> 24));
 
-                ulong m0 = Unsafe.Add(ref bitRef, (nuint)(b0 >> 6)) & (1UL << (int)b0);
-                ulong m1 = Unsafe.Add(ref bitRef, (nuint)(b1 >> 6)) & (1UL << (int)b1);
-                ulong m2 = Unsafe.Add(ref bitRef, (nuint)(b2 >> 6)) & (1UL << (int)b2);
-                ulong m3 = Unsafe.Add(ref bitRef, (nuint)(b3 >> 6)) & (1UL << (int)b3);
+                ulong k0 = (1UL << (int)h0) | (1UL << (int)(h0 >> 6));
+                ulong k1 = (1UL << (int)h1) | (1UL << (int)(h1 >> 6));
+                ulong k2 = (1UL << (int)h2) | (1UL << (int)(h2 >> 6));
+                ulong k3 = (1UL << (int)h3) | (1UL << (int)(h3 >> 6));
 
-                if ((m0 | m1 | m2 | m3) == 0)
+                ulong d0 = ~Unsafe.Add(ref bitRef, (nuint)((h0 >> 12) & wordMask)) & k0;
+                ulong d1 = ~Unsafe.Add(ref bitRef, (nuint)((h1 >> 12) & wordMask)) & k1;
+                ulong d2 = ~Unsafe.Add(ref bitRef, (nuint)((h2 >> 12) & wordMask)) & k2;
+                ulong d3 = ~Unsafe.Add(ref bitRef, (nuint)((h3 >> 12) & wordMask)) & k3;
+
+                if (d0 != 0 && d1 != 0 && d2 != 0 && d3 != 0)
                     continue;
 
-                if (ProbeQuadWindow4(arena, originalInput, ref srcRef, i, m0, m1, m2, m3, ref asciiState, out patternId))
+                if (ProbeQuadWindow4(arena, originalInput, ref srcRef, i, d0 == 0, d1 == 0, d2 == 0, d3 == 0, ref asciiState, out patternId))
                     return true;
             }
         }
@@ -1049,8 +1056,8 @@ internal sealed class GeneralPatternIndex
         {
             uint q = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref srcRef, i));
             uint h = MixQuad(q);
-            uint b = h & bitMask;
-            if ((Unsafe.Add(ref bitRef, (nuint)(b >> 6)) & (1UL << (int)b)) != 0)
+            ulong k = (1UL << (int)h) | (1UL << (int)(h >> 6));
+            if ((Unsafe.Add(ref bitRef, (nuint)((h >> 12) & wordMask)) & k) == k)
             {
                 if (ProbeQuadBucket(arena, originalInput, q, h, ref asciiState, out patternId))
                     return true;
@@ -1062,8 +1069,8 @@ internal sealed class GeneralPatternIndex
         {
             uint q = BinaryPrimitives.ReadUInt32LittleEndian(scanInput.Slice(i));
             uint h = MixQuad(q);
-            uint b = h & bitMask;
-            if ((bitset[b >> 6] & (1UL << (int)(b & 63))) != 0)
+            ulong k = (1UL << (int)(h & 63)) | (1UL << (int)((h >> 6) & 63));
+            if ((bitset[(h >> 12) & wordMask] & k) == k)
             {
                 if (ProbeQuadBucket(arena, originalInput, q, h, ref asciiState, out patternId))
                     return true;
@@ -1082,33 +1089,33 @@ internal sealed class GeneralPatternIndex
         ReadOnlySpan<byte> originalInput,
         ref byte srcRef,
         nuint i,
-        ulong m0,
-        ulong m1,
-        ulong m2,
-        ulong m3,
+        bool hit0,
+        bool hit1,
+        bool hit2,
+        bool hit3,
         ref int asciiState,
         out int patternId)
     {
         ulong w = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref srcRef, i));
-        if (m0 != 0)
+        if (hit0)
         {
             uint q0 = (uint)w;
             if (ProbeQuadBucket(arena, originalInput, q0, MixQuad(q0), ref asciiState, out patternId))
                 return true;
         }
-        if (m1 != 0)
+        if (hit1)
         {
             uint q1 = (uint)(w >> 8);
             if (ProbeQuadBucket(arena, originalInput, q1, MixQuad(q1), ref asciiState, out patternId))
                 return true;
         }
-        if (m2 != 0)
+        if (hit2)
         {
             uint q2 = (uint)(w >> 16);
             if (ProbeQuadBucket(arena, originalInput, q2, MixQuad(q2), ref asciiState, out patternId))
                 return true;
         }
-        if (m3 != 0)
+        if (hit3)
         {
             uint q3 = (uint)(w >> 24);
             if (ProbeQuadBucket(arena, originalInput, q3, MixQuad(q3), ref asciiState, out patternId))
@@ -1296,7 +1303,7 @@ internal sealed class GeneralPatternIndex
     private void MatchAllQuad(SlabArena arena, ReadOnlySpan<byte> originalInput, scoped ReadOnlySpan<byte> scanInput, ref int asciiState, ref SpanMatchCollector collector)
     {
         ulong[] bitset = _quadBitset!;
-        uint bitMask = _quadBitMask;
+        uint wordMask = _quadBitMask;
 
         Span<uint> seenInline = stackalloc uint[16];
         int seenCount = 0;
@@ -1311,8 +1318,8 @@ internal sealed class GeneralPatternIndex
         {
             uint q = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref srcRef, i));
             uint h = MixQuad(q);
-            uint b = h & bitMask;
-            if ((Unsafe.Add(ref bitRef, (nuint)(b >> 6)) & (1UL << (int)b)) == 0)
+            ulong k = (1UL << (int)h) | (1UL << (int)(h >> 6));
+            if ((Unsafe.Add(ref bitRef, (nuint)((h >> 12) & wordMask)) & k) != k)
                 continue;
 
             ProbeQuadBucketAll(arena, originalInput, q, h, ref asciiState, seenInline, ref seenCount, ref seenOverflow, ref collector);
@@ -1323,8 +1330,8 @@ internal sealed class GeneralPatternIndex
         {
             uint q = BinaryPrimitives.ReadUInt32LittleEndian(scanInput.Slice(i));
             uint h = MixQuad(q);
-            uint b = h & bitMask;
-            if ((bitset[b >> 6] & (1UL << (int)(b & 63))) == 0)
+            ulong k = (1UL << (int)(h & 63)) | (1UL << (int)((h >> 6) & 63));
+            if ((bitset[(h >> 12) & wordMask] & k) != k)
                 continue;
 
             ProbeQuadBucketAll(arena, originalInput, q, h, ref asciiState, seenInline, ref seenCount, ref seenOverflow, ref collector);
