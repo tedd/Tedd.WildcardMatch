@@ -1,9 +1,11 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 #if NET10_0_OR_GREATER
 using System.Numerics;
-using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 #endif
 
@@ -52,23 +54,185 @@ internal sealed class ExactHashIndex
         _lengthMask = lengthMask;
     }
 
-    internal static ExactHashIndex Build(SlabArenaWriter arena, ReadOnlySpan<(uint SrcAddr, int Length, int PatternId)> items, bool asciiIgnoreCase, PatternSource source)
+    internal static unsafe ExactHashIndex Build(SlabArenaWriter arena, ReadOnlySpan<(uint SrcAddr, int Length, int PatternId)> items, bool asciiIgnoreCase, PatternSource source)
     {
+        int n = items.Length;
         int capacity = 16;
-        int target = (int)(((long)items.Length * 4 + 2) / 3);
+        int target = (int)(((long)n * 4 + 2) / 3);
         if (target < 16) target = 16;
         while (capacity < target) capacity <<= 1;
 
         int mask = capacity - 1;
         // +16 mirrored tail bytes so Vector128.LoadUnsafe at any index in [0..mask] is always in-bounds.
         var control = new byte[capacity + 16];
+#if NET10_0_OR_GREATER
+        var entries = GC.AllocateUninitializedArray<Entry>(capacity);
+#else
         var entries = new Entry[capacity];
+#endif
+
+        if (n == 0)
+            return new ExactHashIndex(control, entries, mask, 0, 0, 0);
 
         int minLen = int.MaxValue;
         int maxLen = 0;
         ulong lenMask = 0;
 
-        for (int i = 0; i < items.Length; i++)
+        if (n >= 4096 && Environment.ProcessorCount > 1)
+        {
+            int numChunks = Math.Min(Environment.ProcessorCount, Math.Max(2, (n + 1023) >> 10));
+            int chunkSize = (n + numChunks - 1) / numChunks;
+            int actualChunks = (n + chunkSize - 1) / chunkSize;
+            var chunkArenaBytes = new int[actualChunks + 1];
+            var chunkMinLen = new int[actualChunks];
+            var chunkMaxLen = new int[actualChunks];
+            var chunkLenMask = new ulong[actualChunks];
+
+            ulong[] hashes = ArrayPool<ulong>.Shared.Rent(n);
+            uint[] dstAddrs = ArrayPool<uint>.Shared.Rent(n);
+
+            try
+            {
+                fixed ((uint SrcAddr, int Length, int PatternId)* itemsPtr = &MemoryMarshal.GetReference(items))
+                {
+                    nint itemsAddr = (nint)itemsPtr;
+                    for (int c = 0; c < actualChunks; c++)
+                    {
+                        int s = c * chunkSize;
+                        int e = Math.Min(n, s + chunkSize);
+                        int sum = 0;
+                        for (int i = s; i < e; i++)
+                        {
+                            int len = itemsPtr[i].Length;
+                            if (len > 0)
+                                sum += (len + 3) & ~3;
+                        }
+                        chunkArenaBytes[c + 1] = chunkArenaBytes[c] + sum;
+                    }
+
+                    int totalArenaBytes = chunkArenaBytes[actualChunks];
+                    uint baseAddr = 0;
+                    byte[] slab = Array.Empty<byte>();
+                    int slabBase = 0;
+                    bool contiguous = totalArenaBytes == 0 || arena.TryReserveContiguous(totalArenaBytes, out baseAddr, out slab, out slabBase);
+
+                    if (!contiguous)
+                    {
+                        for (int i = 0; i < n; i++)
+                        {
+                            var (srcAddr, length, _) = itemsPtr[i];
+                            if (length == 0)
+                            {
+                                dstAddrs[i] = SlabArena.NullAddress;
+                                hashes[i] = HashOrdinalBytes(ReadOnlySpan<byte>.Empty);
+                            }
+                            else
+                            {
+                                ReadOnlySpan<byte> raw = source.GetSpan(srcAddr, 0, length);
+                                if (asciiIgnoreCase)
+                                {
+                                    dstAddrs[i] = arena.Allocate(length, out Span<byte> dest);
+                                    GeneralPatternIndex.FoldAsciiToBuffer(raw, dest);
+                                    hashes[i] = HashOrdinalBytes(dest);
+                                }
+                                else
+                                {
+                                    dstAddrs[i] = arena.WriteBytes(raw);
+                                    hashes[i] = HashOrdinalBytes(raw);
+                                }
+                            }
+                        }
+                        for (int i = 0; i < n; i++)
+                        {
+                            int length = itemsPtr[i].Length;
+                            if (length < minLen) minLen = length;
+                            if (length > maxLen) maxLen = length;
+                            if (length < 64) lenMask |= 1UL << length;
+                        }
+                    }
+                    else
+                    {
+                        ulong emptyHash = HashOrdinalBytes(ReadOnlySpan<byte>.Empty);
+                        Parallel.For(0, actualChunks, c =>
+                        {
+                            int s = c * chunkSize;
+                            int e = Math.Min(n, s + chunkSize);
+                            var pItems = ((uint SrcAddr, int Length, int PatternId)*)itemsAddr;
+                            int localOff = chunkArenaBytes[c];
+                            int cMin = int.MaxValue;
+                            int cMax = 0;
+                            ulong cMask = 0;
+
+                            for (int i = s; i < e; i++)
+                            {
+                                var (srcAddr, length, _) = pItems[i];
+                                if (length < cMin) cMin = length;
+                                if (length > cMax) cMax = length;
+                                if (length < 64) cMask |= 1UL << length;
+
+                                if (length == 0)
+                                {
+                                    dstAddrs[i] = SlabArena.NullAddress;
+                                    hashes[i] = emptyHash;
+                                }
+                                else
+                                {
+                                    ReadOnlySpan<byte> raw = source.GetSpan(srcAddr, 0, length);
+                                    Span<byte> dest = slab.AsSpan(slabBase + localOff, length);
+                                    if (asciiIgnoreCase)
+                                    {
+                                        GeneralPatternIndex.FoldAsciiToBuffer(raw, dest);
+                                        hashes[i] = HashOrdinalBytes(dest);
+                                    }
+                                    else
+                                    {
+                                        raw.CopyTo(dest);
+                                        hashes[i] = HashOrdinalBytes(raw);
+                                    }
+                                    dstAddrs[i] = baseAddr + ((uint)localOff >> 2);
+                                    localOff += (length + 3) & ~3;
+                                }
+                            }
+
+                            chunkMinLen[c] = cMin;
+                            chunkMaxLen[c] = cMax;
+                            chunkLenMask[c] = cMask;
+                        });
+
+                        for (int c = 0; c < actualChunks; c++)
+                        {
+                            if (chunkMinLen[c] < minLen) minLen = chunkMinLen[c];
+                            if (chunkMaxLen[c] > maxLen) maxLen = chunkMaxLen[c];
+                            lenMask |= chunkLenMask[c];
+                        }
+                    }
+
+                    // Scatter precomputed hashes & arena addresses into control[] and entries[].
+                    for (int i = 0; i < n; i++)
+                    {
+                        ulong hash = hashes[i];
+                        byte h2 = (byte)(0x80u | ((uint)(hash >> 57) & 0x7Fu));
+                        int slot = (int)hash & mask;
+                        while (control[slot] != EmptyCtrl)
+                            slot = (slot + 1) & mask;
+
+                        control[slot] = h2;
+                        if (slot < 16) control[capacity + slot] = h2;
+                        var (_, length, patternId) = itemsPtr[i];
+                        entries[slot] = new Entry(dstAddrs[i], length, patternId);
+                    }
+                }
+
+                return new ExactHashIndex(control, entries, mask, minLen, maxLen, lenMask);
+            }
+            finally
+            {
+                ArrayPool<ulong>.Shared.Return(hashes);
+                ArrayPool<uint>.Shared.Return(dstAddrs);
+            }
+        }
+
+        for (int i = 0; i < n; i++)
         {
             var (srcAddr, length, patternId) = items[i];
             if (length < minLen) minLen = length;
@@ -106,7 +270,6 @@ internal sealed class ExactHashIndex
             entries[slot] = new Entry(dstAddr, length, patternId);
         }
 
-        if (items.Length == 0) minLen = 0;
         return new ExactHashIndex(control, entries, mask, minLen, maxLen, lenMask);
     }
 
