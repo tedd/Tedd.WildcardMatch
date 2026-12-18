@@ -886,7 +886,7 @@ internal sealed class ByteMatcher
 
         if (!_useFallback && !_literal)
         {
-            bool fastCase = caseBehavior == 0 || ((caseBehavior == 1 || caseBehavior == 2) && isAscii);
+            bool fastCase = caseBehavior == 0 || (caseBehavior != 3 && isAscii);
             if (fastCase)
             {
                 if (!hasStar)

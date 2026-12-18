@@ -20,7 +20,7 @@ jobs:
     outputs:
       release-changed: ${{ steps.release.outputs.changed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Detect release version change
@@ -44,7 +44,7 @@ jobs:
             }
           }
           "changed=$($changed.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: |
             8.0.x
@@ -64,7 +64,7 @@ jobs:
         run: dotnet run --project src/Tedd.WildcardMatch.Benchmark --no-build --configuration Release -- --validate-packages
       - name: Pack
         run: dotnet pack src/Tedd.WildcardMatch/Tedd.WildcardMatch.csproj --no-build --no-restore --configuration Release --output artifacts/packages
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: nuget-packages
           path: artifacts/packages/*
@@ -75,11 +75,11 @@ jobs:
       contents: read
       id-token: write
     needs: build-test
-    if: github.ref == 'refs/heads/deploy' && needs.build-test.outputs.release-changed == 'true' && github.event_name == 'push'
+    if: github.ref == 'refs/heads/deploy' && needs.build-test.outputs.release-changed == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     environment: nuget
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Verify release branch and version
         shell: pwsh
         run: |
@@ -87,10 +87,10 @@ jobs:
           $project = [xml](Get-Content -LiteralPath 'src/Tedd.WildcardMatch/Tedd.WildcardMatch.csproj')
           $version = [string]$project.Project.PropertyGroup.Version
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Project Version must be MAJOR.MINOR.PATCH.' }
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: nuget-packages
           path: artifacts/packages

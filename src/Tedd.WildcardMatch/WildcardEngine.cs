@@ -64,10 +64,9 @@ internal static partial class WildcardEngine
     internal static int GetCaseBehavior(WildcardOptions options)
     {
         if ((options & WildcardOptions.IgnoreCase) == 0) return 0;
-        CultureInfo culture = (options & WildcardOptions.CultureInvariant) != 0
-            ? CultureInfo.InvariantCulture : CultureInfo.CurrentCulture;
-        string name = culture.Name;
-        if (name.Length == 0) return 1;
+        if ((options & WildcardOptions.CultureInvariant) != 0) return 1;
+        string name = CultureInfo.CurrentCulture.Name;
+        if (name.Length == 0) return 4;
         return (name == "tr" || name.StartsWith("tr-", StringComparison.Ordinal) ||
                 name == "az" || name.StartsWith("az-", StringComparison.Ordinal)) ? 3 : 2;
     }
@@ -84,7 +83,7 @@ internal static partial class WildcardEngine
         }
         else if (behavior == 2 && value == '\u0130') return 'i';
         if (value >= 'A' && value <= 'Z') return (char)(value + 32);
-        return value < 128 ? value : char.ToLowerInvariant(value);
+        return value < 128 ? value : (behavior == 1 ? char.ToLowerInvariant(value) : char.ToLower(value, CultureInfo.CurrentCulture));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
