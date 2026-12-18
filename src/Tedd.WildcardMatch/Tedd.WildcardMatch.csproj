@@ -2,12 +2,22 @@
 
 	<PropertyGroup>
 		<TargetFrameworks>netstandard2.1;net10.0;net11.0</TargetFrameworks>
-		<Description>High-performance wildcard matching with string, ReadOnlySpan&lt;char&gt;, and ReadOnlySpan&lt;byte&gt; (UTF-8, ASCII, UTF-16/Unicode) APIs.</Description>
+		<Description>Highly optimized, zero-allocation wildcard matching (* and ?) for .NET — up to 8x faster than the nearest .NET wildcard library.
+
+Single-pattern matching (WildcardMatch): Direct iterative engine with SIMD/AVX2 and SWAR fast paths across string, ReadOnlySpan&lt;char&gt;, and ReadOnlySpan&lt;byte&gt; (UTF-8, ASCII, UTF-16/Unicode), plus a Regex-backed option (WildcardMatchRegex).
+
+Multi-pattern matching (WildcardSet / WildcardSet&lt;TValue&gt;): Precompile thousands to millions of wildcards (DNS blocklists, URL/path filters, routing tables) via streaming UTF-8 ingestion into an immutable, thread-safe, zero-GC chunked byte[] SlabArena partitioned by pattern shape:
+- Exact literals: SwissTable-style open-addressed hash index with 16-wide Vector128 probing and 64-bit length-bitmask rejection.
+- Prefix (prefix*) and suffix (*suffix) wildcards: Forward and reversed BFS-packed compressed Adaptive Radix Trees (ART: Node0/Node4/Node16/Node48/Node256) with zero-allocation backward scanning.
+- Prefix+suffix and general wildcards (*foo*bar*, host-???.net): Compile-time n-gram frequency analysis routing prefix*suffix to the rarer radix side, plus 4-byte quadgram rarest-anchor prefiltering (L1 occupancy bitset and open-addressed table) with 2-byte/1-byte fallbacks.
+
+Website &amp; benchmarks: https://tedd.no/Tedd.WildcardMatch/
+GitHub: https://github.com/tedd/Tedd.WildcardMatch</Description>
 		<PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
-		<PackageTags>wildcard;matching;pattern;star;questionmark</PackageTags>
+		<PackageTags>wildcard;matching;pattern;star;questionmark;span;utf8;simd;radix-tree;wildcardset;multi-pattern;performance</PackageTags>
 		<Version>2.5.0</Version>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-		<PackageProjectUrl>https://github.com/tedd/Tedd.WildcardMatch</PackageProjectUrl>
+		<PackageProjectUrl>https://tedd.no/Tedd.WildcardMatch/</PackageProjectUrl>
 		<RepositoryUrl>https://github.com/tedd/Tedd.WildcardMatch.git</RepositoryUrl>
 
 		<PackageId>Tedd.WildcardMatch</PackageId>
