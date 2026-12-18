@@ -914,7 +914,7 @@ public sealed class WildcardSetBuilder
                 });
             }
 
-            long estArena = exactBytes + totalExact * 5L
+            long estArena = exactBytes + totalExact * 9L
                 + generalBytes + totalGen * 5L
                 + (prefixBytes + suffixBytes) + (totalPrefix + totalSuffix) * 12L
                 + 4096L;
@@ -1211,7 +1211,7 @@ public sealed class WildcardSetBuilder
             try
             {
                 // Pre-size finalArenaWriter to eliminate geometric doubling copies.
-                long estArena = exactBytes + exactItems.Count * 5L
+                long estArena = exactBytes + exactItems.Count * 9L
                     + generalBytes + generalCount * 5L
                     + (prefixBytes + suffixBytes) + (prefixItems.Count + suffixItems.Count) * 12L
                     + 4096L;

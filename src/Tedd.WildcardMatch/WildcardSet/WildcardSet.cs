@@ -26,6 +26,7 @@ public sealed unsafe class WildcardSet
     private readonly bool _singleline;
     private readonly bool _asciiIgnoreCase;
     private readonly bool _anyContainsLf;
+    private readonly bool _exactOnly;
     private readonly SlabArena? _arena;
     private readonly ExactHashIndex? _exact;
     private readonly RadixIndex? _suffix;
@@ -51,6 +52,7 @@ public sealed unsafe class WildcardSet
         _singleline = singleline;
         _asciiIgnoreCase = asciiIgnoreCase;
         _anyContainsLf = anyContainsLf;
+        _exactOnly = exact != null && suffix == null && prefix == null && general == null;
         _arena = arena;
         _exact = exact;
         _suffix = suffix;
@@ -144,16 +146,42 @@ public sealed unsafe class WildcardSet
     public bool IsMatch(string input)
     {
         ThrowIfNull(input, nameof(input));
-        return TryMatch(input.AsSpan(), out _);
+        return IsMatch(input.AsSpan());
     }
 
     /// <summary>Returns true if any pattern in the set matches <paramref name="input"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool IsMatch(ReadOnlySpan<char> input) => TryMatch(input, out _);
+    public bool IsMatch(ReadOnlySpan<char> input)
+    {
+#if NET10_0_OR_GREATER
+        if (_exactOnly && !_singleline && !_anyContainsLf && _asciiIgnoreCase)
+        {
+            ReadOnlySpan<char> window = input.Length > 0 && input[input.Length - 1] == '\n'
+                ? input.Slice(0, input.Length - 1)
+                : input;
+            int pid = _exact!.MatchUtf16AsciiIgnoreCase(_arena!, window);
+            if (pid != -2) return pid >= 0;
+            return TryMatchUtf16Fallback(input, out _);
+        }
+#endif
+        return TryMatch(input, out _);
+    }
 
     /// <summary>Returns true if any pattern in the set matches the UTF-8 <paramref name="utf8Input"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool IsMatch(ReadOnlySpan<byte> utf8Input) => TryMatch(utf8Input, out _);
+    public bool IsMatch(ReadOnlySpan<byte> utf8Input)
+    {
+        if (_exactOnly && !_singleline && !_anyContainsLf)
+        {
+            ReadOnlySpan<byte> window = utf8Input.Length > 0 && utf8Input[utf8Input.Length - 1] == (byte)'\n'
+                ? utf8Input.Slice(0, utf8Input.Length - 1)
+                : utf8Input;
+            return (_asciiIgnoreCase
+                ? _exact!.Match<AsciiIgnoreCasePolicy>(_arena!, window)
+                : _exact!.Match<OrdinalCasePolicy>(_arena!, window)) >= 0;
+        }
+        return TryMatch(utf8Input, out _);
+    }
 
     /// <summary>
     /// Returns true if any pattern matches <paramref name="input"/> and outputs the matched
@@ -183,6 +211,20 @@ public sealed unsafe class WildcardSet
             return TryMatch(ReadOnlySpan<byte>.Empty, out patternId);
 
 #if NET10_0_OR_GREATER
+        if (_exactOnly && !_singleline && !_anyContainsLf && _asciiIgnoreCase)
+        {
+            ReadOnlySpan<char> window = input[input.Length - 1] == '\n'
+                ? input.Slice(0, input.Length - 1)
+                : input;
+            int pid = _exact!.MatchUtf16AsciiIgnoreCase(_arena!, window);
+            if (pid != -2)
+            {
+                patternId = pid;
+                return pid >= 0;
+            }
+            return TryMatchUtf16Fallback(input, out patternId);
+        }
+
         if (input.Length <= 256)
         {
             Span<byte> buf = stackalloc byte[256];
@@ -248,6 +290,16 @@ public sealed unsafe class WildcardSet
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryMatch(ReadOnlySpan<byte> utf8Input, out int patternId)
     {
+        if (_exactOnly && !_singleline && !_anyContainsLf)
+        {
+            ReadOnlySpan<byte> window = utf8Input.Length > 0 && utf8Input[utf8Input.Length - 1] == (byte)'\n'
+                ? utf8Input.Slice(0, utf8Input.Length - 1)
+                : utf8Input;
+            return _asciiIgnoreCase
+                ? _exact!.TryMatch<AsciiIgnoreCasePolicy>(_arena!, window, out patternId)
+                : _exact!.TryMatch<OrdinalCasePolicy>(_arena!, window, out patternId);
+        }
+
         if (_count == 0)
         {
             patternId = -1;
@@ -363,7 +415,11 @@ public sealed unsafe class WildcardSet
         }
 
         if (_asciiIgnoreCase)
+        {
+            if (_exactOnly)
+                return TryMatchBatchExactUtf8ArrayAsciiIgnoreCase(utf8Inputs, patternIds);
             return TryMatchBatchUtf8ArrayAsciiIgnoreCase(utf8Inputs, patternIds);
+        }
 
         return TryMatchBatchUtf8ArrayOrdinal(utf8Inputs, patternIds);
     }
@@ -407,7 +463,11 @@ public sealed unsafe class WildcardSet
         }
 
         if (_asciiIgnoreCase)
+        {
+            if (_exactOnly)
+                return TryMatchBatchExactUtf8MemoryAsciiIgnoreCase(utf8Inputs, patternIds);
             return TryMatchBatchUtf8MemoryAsciiIgnoreCase(utf8Inputs, patternIds);
+        }
 
         return TryMatchBatchUtf8MemoryOrdinal(utf8Inputs, patternIds);
     }
@@ -556,9 +616,10 @@ public sealed unsafe class WildcardSet
         Span<int> winLengths = stackalloc int[BatchWidth];
         Span<ulong> hashes = stackalloc ulong[BatchWidth];
 
-        fixed (byte* exactCtrl = exact?.ControlArray)
+        fixed (byte* exactRaw = exact?.BucketsRaw)
         {
-            int exactMask = exact != null ? exact.Mask : 0;
+            byte* exactBase = exactRaw != null ? exactRaw + exact!.BucketBaseOffset : null;
+            int exactMask = exact != null ? exact.BucketMask : 0;
 
             for (int baseIdx = 0; baseIdx < n; baseIdx += BatchWidth)
             {
@@ -584,12 +645,12 @@ public sealed unsafe class WildcardSet
 
                         if (exact != null && exact.MatchesLength(wLen))
                         {
-                            ulong h = ExactHashIndex.HashOrdinalBytes(batchBuf.Slice(k * Stride, wLen));
+                            ulong h = exact.HashOrdinal(batchBuf.Slice(k * Stride, wLen));
                             hashes[k] = h;
                             exactActive |= bit;
 #if NET10_0_OR_GREATER
                             if (Sse.IsSupported)
-                                Sse.Prefetch0(exactCtrl + ((int)h & exactMask));
+                                Sse.Prefetch0(exactBase + (((nint)(int)h & exactMask) << 6));
 #endif
                         }
                     }
@@ -692,6 +753,109 @@ public sealed unsafe class WildcardSet
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
 #endif
+    private int TryMatchBatchExactUtf8ArrayAsciiIgnoreCase(ReadOnlySpan<byte[]> inputs, Span<int> patternIds)
+    {
+        const int BatchWidth = 16;
+
+        int n = inputs.Length;
+        int matchCount = 0;
+        SlabArena arena = _arena!;
+        byte[]? singleSlab = arena.SingleSlab;
+        ExactHashIndex exact = _exact!;
+
+        Span<int> winLengths = stackalloc int[BatchWidth];
+        Span<ulong> hashes = stackalloc ulong[BatchWidth];
+        Span<uint> addrs = stackalloc uint[BatchWidth];
+
+        fixed (byte* exactRaw = exact.BucketsRaw)
+        fixed (byte* slabPtr = singleSlab)
+        {
+            byte* exactBase = exactRaw + exact.BucketBaseOffset;
+            int exactMask = exact.BucketMask;
+
+            for (int baseIdx = 0; baseIdx < n; baseIdx += BatchWidth)
+            {
+                int bCount = n - baseIdx;
+                if (bCount > BatchWidth) bCount = BatchWidth;
+
+                uint exactActive = 0;
+
+                // Stage 1: Hash in registers + Prefetch Bucket64 cache lines in parallel (MLP=8)
+                for (int k = 0; k < bCount; k++)
+                {
+                    byte[] arr = inputs[baseIdx + k];
+                    ThrowIfNull(arr, nameof(inputs));
+                    int len = arr.Length;
+                    int wLen = len > 0 && arr[len - 1] == (byte)'\n' ? len - 1 : len;
+                    winLengths[k] = wLen;
+
+                    if (exact.MatchesLength(wLen))
+                    {
+                        ulong h = exact.HashAsciiIgnoreCase(arr.AsSpan(0, wLen));
+                        hashes[k] = h;
+                        exactActive |= 1u << k;
+#if NET10_0_OR_GREATER
+                        if (Sse.IsSupported)
+                            Sse.Prefetch0(exactBase + (((nint)(int)h & exactMask) << 6));
+#endif
+                    }
+                    else
+                    {
+                        patternIds[baseIdx + k] = -1;
+                    }
+                }
+
+                // Stage 2: Probe Bucket64 (already in L1) + Prefetch SlabArena cache lines for hits in parallel!
+                uint verifyActive = 0;
+                uint m = exactActive;
+                while (m != 0)
+                {
+                    int k = TrailingZeroCount32(m);
+                    m &= m - 1;
+                    int probe = exact.ProbeFirstBucket(hashes[k], winLengths[k], out uint addr);
+                    if (probe == 1)
+                    {
+                        addrs[k] = addr;
+                        verifyActive |= 1u << k;
+#if NET10_0_OR_GREATER
+                        if (Sse.IsSupported && slabPtr != null)
+                            Sse.Prefetch0(slabPtr + ((nint)addr << 2));
+#endif
+                    }
+                    else if (probe == 0)
+                    {
+                        patternIds[baseIdx + k] = -1;
+                    }
+                    else
+                    {
+                        int pid = exact.MatchWithHash<AsciiIgnoreCasePolicy>(arena, inputs[baseIdx + k].AsSpan(0, winLengths[k]), hashes[k]);
+                        patternIds[baseIdx + k] = pid;
+                        if (pid >= 0) matchCount++;
+                    }
+                }
+
+                // Stage 3: Verify SlabArena bytes (already in L1) for candidate hits
+                uint v = verifyActive;
+                while (v != 0)
+                {
+                    int k = TrailingZeroCount32(v);
+                    v &= v - 1;
+                    ReadOnlySpan<byte> span = inputs[baseIdx + k].AsSpan(0, winLengths[k]);
+                    int pid = ExactHashIndex.VerifyMatch<AsciiIgnoreCasePolicy>(arena, singleSlab, addrs[k], span);
+                    if (pid < 0)
+                        pid = exact.MatchWithHash<AsciiIgnoreCasePolicy>(arena, span, hashes[k]);
+                    patternIds[baseIdx + k] = pid;
+                    if (pid >= 0) matchCount++;
+                }
+            }
+        }
+
+        return matchCount;
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
     private int TryMatchBatchUtf8ArrayAsciiIgnoreCase(ReadOnlySpan<byte[]> inputs, Span<int> patternIds)
     {
         const int BatchWidth = 8;
@@ -710,9 +874,10 @@ public sealed unsafe class WildcardSet
         Span<int> winLengths = stackalloc int[BatchWidth];
         Span<ulong> hashes = stackalloc ulong[BatchWidth];
 
-        fixed (byte* exactCtrl = exact?.ControlArray)
+        fixed (byte* exactRaw = exact?.BucketsRaw)
         {
-            int exactMask = exact != null ? exact.Mask : 0;
+            byte* exactBase = exactRaw != null ? exactRaw + exact!.BucketBaseOffset : null;
+            int exactMask = exact != null ? exact.BucketMask : 0;
 
             for (int baseIdx = 0; baseIdx < n; baseIdx += BatchWidth)
             {
@@ -740,12 +905,12 @@ public sealed unsafe class WildcardSet
 
                         if (exact != null && exact.MatchesLength(wLen))
                         {
-                            ulong h = ExactHashIndex.HashOrdinalBytes(batchBuf.Slice(k * Stride, wLen));
+                            ulong h = exact.HashOrdinal(batchBuf.Slice(k * Stride, wLen));
                             hashes[k] = h;
                             exactActive |= bit;
 #if NET10_0_OR_GREATER
                             if (Sse.IsSupported)
-                                Sse.Prefetch0(exactCtrl + ((int)h & exactMask));
+                                Sse.Prefetch0(exactBase + (((nint)(int)h & exactMask) << 6));
 #endif
                         }
                     }
@@ -857,9 +1022,10 @@ public sealed unsafe class WildcardSet
         Span<int> winLengths = stackalloc int[BatchWidth];
         Span<ulong> hashes = stackalloc ulong[BatchWidth];
 
-        fixed (byte* exactCtrl = exact?.ControlArray)
+        fixed (byte* exactRaw = exact?.BucketsRaw)
         {
-            int exactMask = exact != null ? exact.Mask : 0;
+            byte* exactBase = exactRaw != null ? exactRaw + exact!.BucketBaseOffset : null;
+            int exactMask = exact != null ? exact.BucketMask : 0;
 
             for (int baseIdx = 0; baseIdx < n; baseIdx += BatchWidth)
             {
@@ -879,12 +1045,12 @@ public sealed unsafe class WildcardSet
 
                     if (exact != null && exact.MatchesLength(wLen))
                     {
-                        ulong h = ExactHashIndex.HashOrdinalBytes(arr.AsSpan(0, wLen));
+                        ulong h = exact.HashOrdinal(arr.AsSpan(0, wLen));
                         hashes[k] = h;
                         exactActive |= 1u << k;
 #if NET10_0_OR_GREATER
                         if (Sse.IsSupported)
-                            Sse.Prefetch0(exactCtrl + ((int)h & exactMask));
+                            Sse.Prefetch0(exactBase + (((nint)(int)h & exactMask) << 6));
 #endif
                     }
                 }
@@ -968,6 +1134,105 @@ public sealed unsafe class WildcardSet
 #if NET10_0_OR_GREATER
     [SkipLocalsInit]
 #endif
+    private int TryMatchBatchExactUtf8MemoryAsciiIgnoreCase(ReadOnlySpan<ReadOnlyMemory<byte>> inputs, Span<int> patternIds)
+    {
+        const int BatchWidth = 16;
+
+        int n = inputs.Length;
+        int matchCount = 0;
+        SlabArena arena = _arena!;
+        byte[]? singleSlab = arena.SingleSlab;
+        ExactHashIndex exact = _exact!;
+
+        Span<int> winLengths = stackalloc int[BatchWidth];
+        Span<ulong> hashes = stackalloc ulong[BatchWidth];
+        Span<uint> addrs = stackalloc uint[BatchWidth];
+
+        fixed (byte* exactRaw = exact.BucketsRaw)
+        fixed (byte* slabPtr = singleSlab)
+        {
+            byte* exactBase = exactRaw + exact.BucketBaseOffset;
+            int exactMask = exact.BucketMask;
+
+            for (int baseIdx = 0; baseIdx < n; baseIdx += BatchWidth)
+            {
+                int bCount = n - baseIdx;
+                if (bCount > BatchWidth) bCount = BatchWidth;
+
+                uint exactActive = 0;
+
+                for (int k = 0; k < bCount; k++)
+                {
+                    ReadOnlySpan<byte> span = inputs[baseIdx + k].Span;
+                    int len = span.Length;
+                    int wLen = len > 0 && span[len - 1] == (byte)'\n' ? len - 1 : len;
+                    winLengths[k] = wLen;
+
+                    if (exact.MatchesLength(wLen))
+                    {
+                        ulong h = exact.HashAsciiIgnoreCase(span.Slice(0, wLen));
+                        hashes[k] = h;
+                        exactActive |= 1u << k;
+#if NET10_0_OR_GREATER
+                        if (Sse.IsSupported)
+                            Sse.Prefetch0(exactBase + (((nint)(int)h & exactMask) << 6));
+#endif
+                    }
+                    else
+                    {
+                        patternIds[baseIdx + k] = -1;
+                    }
+                }
+
+                uint verifyActive = 0;
+                uint m = exactActive;
+                while (m != 0)
+                {
+                    int k = TrailingZeroCount32(m);
+                    m &= m - 1;
+                    int probe = exact.ProbeFirstBucket(hashes[k], winLengths[k], out uint addr);
+                    if (probe == 1)
+                    {
+                        addrs[k] = addr;
+                        verifyActive |= 1u << k;
+#if NET10_0_OR_GREATER
+                        if (Sse.IsSupported && slabPtr != null)
+                            Sse.Prefetch0(slabPtr + ((nint)addr << 2));
+#endif
+                    }
+                    else if (probe == 0)
+                    {
+                        patternIds[baseIdx + k] = -1;
+                    }
+                    else
+                    {
+                        int pid = exact.MatchWithHash<AsciiIgnoreCasePolicy>(arena, inputs[baseIdx + k].Span.Slice(0, winLengths[k]), hashes[k]);
+                        patternIds[baseIdx + k] = pid;
+                        if (pid >= 0) matchCount++;
+                    }
+                }
+
+                uint v = verifyActive;
+                while (v != 0)
+                {
+                    int k = TrailingZeroCount32(v);
+                    v &= v - 1;
+                    ReadOnlySpan<byte> span = inputs[baseIdx + k].Span.Slice(0, winLengths[k]);
+                    int pid = ExactHashIndex.VerifyMatch<AsciiIgnoreCasePolicy>(arena, singleSlab, addrs[k], span);
+                    if (pid < 0)
+                        pid = exact.MatchWithHash<AsciiIgnoreCasePolicy>(arena, span, hashes[k]);
+                    patternIds[baseIdx + k] = pid;
+                    if (pid >= 0) matchCount++;
+                }
+            }
+        }
+
+        return matchCount;
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
     private int TryMatchBatchUtf8MemoryAsciiIgnoreCase(ReadOnlySpan<ReadOnlyMemory<byte>> inputs, Span<int> patternIds)
     {
         const int BatchWidth = 8;
@@ -986,9 +1251,10 @@ public sealed unsafe class WildcardSet
         Span<int> winLengths = stackalloc int[BatchWidth];
         Span<ulong> hashes = stackalloc ulong[BatchWidth];
 
-        fixed (byte* exactCtrl = exact?.ControlArray)
+        fixed (byte* exactRaw = exact?.BucketsRaw)
         {
-            int exactMask = exact != null ? exact.Mask : 0;
+            byte* exactBase = exactRaw != null ? exactRaw + exact!.BucketBaseOffset : null;
+            int exactMask = exact != null ? exact.BucketMask : 0;
 
             for (int baseIdx = 0; baseIdx < n; baseIdx += BatchWidth)
             {
@@ -1015,12 +1281,12 @@ public sealed unsafe class WildcardSet
 
                         if (exact != null && exact.MatchesLength(wLen))
                         {
-                            ulong h = ExactHashIndex.HashOrdinalBytes(batchBuf.Slice(k * Stride, wLen));
+                            ulong h = exact.HashOrdinal(batchBuf.Slice(k * Stride, wLen));
                             hashes[k] = h;
                             exactActive |= bit;
 #if NET10_0_OR_GREATER
                             if (Sse.IsSupported)
-                                Sse.Prefetch0(exactCtrl + ((int)h & exactMask));
+                                Sse.Prefetch0(exactBase + (((nint)(int)h & exactMask) << 6));
 #endif
                         }
                     }
@@ -1132,9 +1398,10 @@ public sealed unsafe class WildcardSet
         Span<int> winLengths = stackalloc int[BatchWidth];
         Span<ulong> hashes = stackalloc ulong[BatchWidth];
 
-        fixed (byte* exactCtrl = exact?.ControlArray)
+        fixed (byte* exactRaw = exact?.BucketsRaw)
         {
-            int exactMask = exact != null ? exact.Mask : 0;
+            byte* exactBase = exactRaw != null ? exactRaw + exact!.BucketBaseOffset : null;
+            int exactMask = exact != null ? exact.BucketMask : 0;
 
             for (int baseIdx = 0; baseIdx < n; baseIdx += BatchWidth)
             {
@@ -1153,12 +1420,12 @@ public sealed unsafe class WildcardSet
 
                     if (exact != null && exact.MatchesLength(wLen))
                     {
-                        ulong h = ExactHashIndex.HashOrdinalBytes(span.Slice(0, wLen));
+                        ulong h = exact.HashOrdinal(span.Slice(0, wLen));
                         hashes[k] = h;
                         exactActive |= 1u << k;
 #if NET10_0_OR_GREATER
                         if (Sse.IsSupported)
-                            Sse.Prefetch0(exactCtrl + ((int)h & exactMask));
+                            Sse.Prefetch0(exactBase + (((nint)(int)h & exactMask) << 6));
 #endif
                     }
                 }
