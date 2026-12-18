@@ -812,7 +812,6 @@ internal sealed class GeneralPatternIndex
 #endif
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryMatchPreFolded(SlabArena arena, ReadOnlySpan<byte> originalInput, ReadOnlySpan<byte> foldedInput, out int patternId)
     {
         int asciiState = 0;
@@ -1009,7 +1008,6 @@ internal sealed class GeneralPatternIndex
         return false;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool TryMatchQuad(SlabArena arena, ReadOnlySpan<byte> originalInput, ReadOnlySpan<byte> scanInput, ref int asciiState, out int patternId)
     {
         ulong[] bitset = _quadBitset!;
@@ -1020,26 +1018,19 @@ internal sealed class GeneralPatternIndex
         nuint end = (nuint)(scanInput.Length - 3);
         nuint i = 0;
 
-        // 4-way ILP unrolled scan over 4-byte windows: 1 branch per 4 windows when bitset misses.
-        if (end >= 4)
+        // 4-way ILP unrolled scan over 4-byte windows: 1 ulong load (7 useful bytes) + 1 branch per 4 windows.
+        // Re-read q/h only inside the cold hit path so the hot loop has zero stack spills.
+        if (scanInput.Length >= 8)
         {
-            nuint unrollEnd = end - 3;
+            nuint unrollEnd = (nuint)(scanInput.Length - 7);
             for (; i < unrollEnd; i += 4)
             {
-                uint q0 = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref srcRef, i));
-                uint q1 = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref srcRef, i + 1));
-                uint q2 = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref srcRef, i + 2));
-                uint q3 = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref srcRef, i + 3));
+                ulong w = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref srcRef, i));
 
-                uint h0 = MixQuad(q0);
-                uint h1 = MixQuad(q1);
-                uint h2 = MixQuad(q2);
-                uint h3 = MixQuad(q3);
-
-                uint b0 = h0 & bitMask;
-                uint b1 = h1 & bitMask;
-                uint b2 = h2 & bitMask;
-                uint b3 = h3 & bitMask;
+                uint b0 = MixQuad((uint)w) & bitMask;
+                uint b1 = MixQuad((uint)(w >> 8)) & bitMask;
+                uint b2 = MixQuad((uint)(w >> 16)) & bitMask;
+                uint b3 = MixQuad((uint)(w >> 24)) & bitMask;
 
                 ulong m0 = Unsafe.Add(ref bitRef, (nuint)(b0 >> 6)) & (1UL << (int)b0);
                 ulong m1 = Unsafe.Add(ref bitRef, (nuint)(b1 >> 6)) & (1UL << (int)b1);
@@ -1049,10 +1040,8 @@ internal sealed class GeneralPatternIndex
                 if ((m0 | m1 | m2 | m3) == 0)
                     continue;
 
-                if (m0 != 0 && ProbeQuadBucket(arena, originalInput, q0, h0, ref asciiState, out patternId)) return true;
-                if (m1 != 0 && ProbeQuadBucket(arena, originalInput, q1, h1, ref asciiState, out patternId)) return true;
-                if (m2 != 0 && ProbeQuadBucket(arena, originalInput, q2, h2, ref asciiState, out patternId)) return true;
-                if (m3 != 0 && ProbeQuadBucket(arena, originalInput, q3, h3, ref asciiState, out patternId)) return true;
+                if (ProbeQuadWindow4(arena, originalInput, ref srcRef, i, m0, m1, m2, m3, ref asciiState, out patternId))
+                    return true;
             }
         }
 
@@ -1085,6 +1074,50 @@ internal sealed class GeneralPatternIndex
         patternId = -1;
         return false;
     }
+
+#if NET10_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool ProbeQuadWindow4(
+        SlabArena arena,
+        ReadOnlySpan<byte> originalInput,
+        ref byte srcRef,
+        nuint i,
+        ulong m0,
+        ulong m1,
+        ulong m2,
+        ulong m3,
+        ref int asciiState,
+        out int patternId)
+    {
+        ulong w = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref srcRef, i));
+        if (m0 != 0)
+        {
+            uint q0 = (uint)w;
+            if (ProbeQuadBucket(arena, originalInput, q0, MixQuad(q0), ref asciiState, out patternId))
+                return true;
+        }
+        if (m1 != 0)
+        {
+            uint q1 = (uint)(w >> 8);
+            if (ProbeQuadBucket(arena, originalInput, q1, MixQuad(q1), ref asciiState, out patternId))
+                return true;
+        }
+        if (m2 != 0)
+        {
+            uint q2 = (uint)(w >> 16);
+            if (ProbeQuadBucket(arena, originalInput, q2, MixQuad(q2), ref asciiState, out patternId))
+                return true;
+        }
+        if (m3 != 0)
+        {
+            uint q3 = (uint)(w >> 24);
+            if (ProbeQuadBucket(arena, originalInput, q3, MixQuad(q3), ref asciiState, out patternId))
+                return true;
+        }
+        patternId = -1;
+        return false;
+    }
+#endif
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private bool ProbeQuadBucket(SlabArena arena, ReadOnlySpan<byte> originalInput, uint key, uint mixedHash, ref int asciiState, out int patternId)
