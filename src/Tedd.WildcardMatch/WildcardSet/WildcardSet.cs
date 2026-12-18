@@ -162,6 +162,9 @@ public sealed unsafe class WildcardSet
     /// Returns true if any pattern matches <paramref name="input"/> and outputs the matched
     /// pattern ID (0..Count-1). Order is unspecified for fastest early exit.
     /// </summary>
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
     public bool TryMatch(ReadOnlySpan<char> input, out int patternId)
     {
         if (_count == 0)
@@ -172,6 +175,21 @@ public sealed unsafe class WildcardSet
         if (input.IsEmpty)
             return TryMatch(ReadOnlySpan<byte>.Empty, out patternId);
 
+#if NET10_0_OR_GREATER
+        if (input.Length <= 256)
+        {
+            Span<byte> asciiBuf = stackalloc byte[256];
+            if (Ascii.FromUtf16(input, asciiBuf, out int written) == OperationStatus.Done)
+                return TryMatch(asciiBuf.Slice(0, written), out patternId);
+        }
+#endif
+
+        return TryMatchUtf16Fallback(input, out patternId);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryMatchUtf16Fallback(ReadOnlySpan<char> input, out int patternId)
+    {
         int maxBytes = Encoding.UTF8.GetMaxByteCount(input.Length);
         byte[]? rented = null;
         Span<byte> buf = maxBytes <= 512
@@ -201,7 +219,74 @@ public sealed unsafe class WildcardSet
             return false;
         }
 
-        // Exact & Radix indexes match an exact window; handle the single optional trailing '\n' here.
+        if (!_singleline && !_anyContainsLf)
+        {
+            if (_asciiIgnoreCase)
+            {
+                if (utf8Input.Length <= 256)
+                    return TryMatchAsciiIgnoreCaseFast(utf8Input, out patternId);
+            }
+            else
+            {
+                return TryMatchOrdinalFast(utf8Input, out patternId);
+            }
+        }
+
+        return TryMatchSlow(utf8Input, out patternId);
+    }
+
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryMatchAsciiIgnoreCaseFast(ReadOnlySpan<byte> utf8Input, out int patternId)
+    {
+        Span<byte> foldedBuf = stackalloc byte[256];
+        if (utf8Input.Length > 0)
+            GeneralPatternIndex.FoldAsciiToBuffer(utf8Input, foldedBuf);
+        ReadOnlySpan<byte> folded = foldedBuf.Slice(0, utf8Input.Length);
+        ReadOnlySpan<byte> window = folded.Length > 0 && folded[folded.Length - 1] == (byte)'\n'
+            ? folded.Slice(0, folded.Length - 1)
+            : folded;
+
+        SlabArena arena = _arena!;
+        if (_exact != null && _exact.TryMatch<OrdinalCasePolicy>(arena, window, out patternId))
+            return true;
+        if (_suffix != null && _suffix.TryMatch<ReverseDirection, OrdinalCasePolicy, DefaultLinePolicy>(arena, window, out patternId))
+            return true;
+        if (_prefix != null && _prefix.TryMatch<ForwardDirection, OrdinalCasePolicy, DefaultLinePolicy>(arena, window, out patternId))
+            return true;
+        if (_general != null)
+            return _general.TryMatchPreFolded(arena, utf8Input, folded, out patternId);
+
+        patternId = -1;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryMatchOrdinalFast(ReadOnlySpan<byte> utf8Input, out int patternId)
+    {
+        ReadOnlySpan<byte> window = utf8Input.Length > 0 && utf8Input[utf8Input.Length - 1] == (byte)'\n'
+            ? utf8Input.Slice(0, utf8Input.Length - 1)
+            : utf8Input;
+
+        SlabArena arena = _arena!;
+        if (_exact != null && _exact.TryMatch<OrdinalCasePolicy>(arena, window, out patternId))
+            return true;
+        if (_suffix != null && _suffix.TryMatch<ReverseDirection, OrdinalCasePolicy, DefaultLinePolicy>(arena, window, out patternId))
+            return true;
+        if (_prefix != null && _prefix.TryMatch<ForwardDirection, OrdinalCasePolicy, DefaultLinePolicy>(arena, window, out patternId))
+            return true;
+        if (_general != null)
+            return _general.TryMatch<OrdinalCasePolicy>(arena, utf8Input, out patternId);
+
+        patternId = -1;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryMatchSlow(ReadOnlySpan<byte> utf8Input, out int patternId)
+    {
         if (!_singleline && !_anyContainsLf)
         {
             ReadOnlySpan<byte> window = utf8Input.Length > 0 && utf8Input[utf8Input.Length - 1] == (byte)'\n'
@@ -219,8 +304,6 @@ public sealed unsafe class WildcardSet
                 return true;
         }
 
-        // GeneralPatternIndex delegates to ByteWildcardEngine/WildcardMatch which already handle
-        // the single optional trailing '\n'; always pass the original unstripped input once.
         if (_general != null)
             return TryMatchGeneral(utf8Input, out patternId);
 

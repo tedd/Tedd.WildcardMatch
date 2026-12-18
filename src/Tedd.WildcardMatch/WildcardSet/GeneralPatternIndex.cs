@@ -21,8 +21,8 @@ internal sealed class GeneralPatternIndex
 {
     private const int BigramBuckets = 4096;
     private const int BigramMask = BigramBuckets - 1;
-    private const int QuadFreqBuckets = 4096;
-    private const int QuadFreqMask = QuadFreqBuckets - 1;
+    private const int QuadFreqBucketsSmall = 4096;
+    private const int QuadFreqBucketsLarge = 65536;
 
     internal readonly struct PatternRecord
     {
@@ -146,6 +146,7 @@ internal sealed class GeneralPatternIndex
         // and collect 4-byte quadgram frequencies on stack (zero heap alloc).
         bool[]? hasQuad = itemCount > 0 ? ArrayPool<bool>.Shared.Rent(itemCount) : null;
         uint[]? chosenQuads = null;
+        ushort[]? rentedQuadFreq = null;
         int quadTotal = 0;
         int bigramTotal = 0;
         int unigramTotal = 0;
@@ -155,8 +156,11 @@ internal sealed class GeneralPatternIndex
 
         try
         {
-            Span<ushort> quadFreq = itemCount > 16 ? stackalloc ushort[QuadFreqBuckets] : Span<ushort>.Empty;
+            Span<ushort> quadFreq = itemCount > 1024
+                ? (rentedQuadFreq = ArrayPool<ushort>.Shared.Rent(QuadFreqBucketsLarge)).AsSpan(0, QuadFreqBucketsLarge)
+                : (itemCount > 16 ? stackalloc ushort[QuadFreqBucketsSmall] : Span<ushort>.Empty);
             if (!quadFreq.IsEmpty) quadFreq.Clear();
+            uint quadFreqMask = (uint)(quadFreq.Length - 1);
 
             for (int i = 0; i < itemCount; i++)
             {
@@ -165,7 +169,7 @@ internal sealed class GeneralPatternIndex
                 uint addr = arena.WriteBytes(raw);
                 records[i] = new PatternRecord(addr, item.Length, item.PatternId, item.MinLength);
 
-                if (HasQuadLiteralRun(raw, foldAscii, quadFreq))
+                if (HasQuadLiteralRun(raw, foldAscii, quadFreq, quadFreqMask))
                 {
                     hasQuad![i] = true;
                     quadTotal++;
@@ -214,7 +218,7 @@ internal sealed class GeneralPatternIndex
                 {
                     if (!hasQuad![i]) continue;
                     ReadOnlySpan<byte> raw = source.GetSpan(items[i].SrcAddr, 0, items[i].Length);
-                    uint bestQ = PickRarestQuad(raw, foldAscii, quadFreq);
+                    uint bestQ = PickRarestQuad(raw, foldAscii, quadFreq, quadFreqMask);
                     chosenQuads[i] = bestQ;
 
                     uint slot = TableHash(MixQuad(bestQ)) & quadTableMask;
@@ -359,6 +363,7 @@ internal sealed class GeneralPatternIndex
         {
             if (hasQuad != null) ArrayPool<bool>.Shared.Return(hasQuad);
             if (chosenQuads != null) ArrayPool<uint>.Shared.Return(chosenQuads);
+            if (rentedQuadFreq != null) ArrayPool<ushort>.Shared.Return(rentedQuadFreq);
         }
     }
 
@@ -366,7 +371,7 @@ internal sealed class GeneralPatternIndex
     private static byte FoldByte(byte b, bool foldAscii) =>
         foldAscii && (uint)(b - 'A') <= 25u ? (byte)(b | 0x20) : b;
 
-    private static bool HasQuadLiteralRun(ReadOnlySpan<byte> raw, bool foldAscii, Span<ushort> quadFreq)
+    private static bool HasQuadLiteralRun(ReadOnlySpan<byte> raw, bool foldAscii, Span<ushort> quadFreq, uint quadFreqMask)
     {
         bool found = false;
         int runStart = 0;
@@ -387,7 +392,7 @@ internal sealed class GeneralPatternIndex
                     for (int k = runStart + 3; k < runEnd; k++)
                     {
                         q = (q & 0x00FFFFFFu) | ((uint)FoldByte(raw[k], foldAscii) << 24);
-                        int h = (int)(MixQuad(q) & QuadFreqMask);
+                        int h = (int)(MixQuad(q) & quadFreqMask);
                         ushort cur = quadFreq[h];
                         if (cur < ushort.MaxValue) quadFreq[h] = (ushort)(cur + 1);
                         q >>= 8;
@@ -403,7 +408,7 @@ internal sealed class GeneralPatternIndex
         return found;
     }
 
-    private static uint PickRarestQuad(ReadOnlySpan<byte> raw, bool foldAscii, ReadOnlySpan<ushort> quadFreq)
+    private static uint PickRarestQuad(ReadOnlySpan<byte> raw, bool foldAscii, ReadOnlySpan<ushort> quadFreq, uint quadFreqMask)
     {
         uint bestQ = 0;
         int bestScore = int.MaxValue;
@@ -425,7 +430,7 @@ internal sealed class GeneralPatternIndex
                     if (quadFreq.IsEmpty)
                         return q;
 
-                    int score = quadFreq[(int)(MixQuad(q) & QuadFreqMask)];
+                    int score = quadFreq[(int)(MixQuad(q) & quadFreqMask)];
                     if (score < bestScore)
                     {
                         bestScore = score;
@@ -454,7 +459,7 @@ internal sealed class GeneralPatternIndex
     internal static int HashBigram(byte b0, byte b1) => (((b0 * 257) ^ (b1 * 31)) + (b0 << 4)) & BigramMask;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void FoldAsciiToBuffer(ReadOnlySpan<byte> src, Span<byte> dst)
+    internal static void FoldAsciiToBuffer(ReadOnlySpan<byte> src, Span<byte> dst)
     {
         int len = src.Length;
 #if NET10_0_OR_GREATER
@@ -511,6 +516,53 @@ internal sealed class GeneralPatternIndex
             dst[i] = (uint)(c - 'A') <= 25u ? (byte)(c | 0x20) : c;
         }
 #endif
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryMatchPreFolded(SlabArena arena, ReadOnlySpan<byte> originalInput, ReadOnlySpan<byte> foldedInput, out int patternId)
+    {
+        int asciiState = 0;
+
+        if (_unanchored != null)
+        {
+            for (int i = 0; i < _unanchored.Length; i++)
+            {
+                ref readonly PatternRecord rec = ref _records[_unanchored[i]];
+                if (MatchesRecord(arena, originalInput, in rec, ref asciiState))
+                {
+                    patternId = rec.PatternId;
+                    return true;
+                }
+            }
+        }
+
+        if (_quadBitset != null && foldedInput.Length >= 4)
+        {
+            if (TryMatchQuad(arena, originalInput, foldedInput, ref asciiState, out patternId))
+                return true;
+        }
+
+        if (_bigramStarts != null && foldedInput.Length >= 2 && TryMatchBigram<OrdinalCasePolicy>(arena, foldedInput, ref asciiState, out patternId))
+            return true;
+
+        if (_unigramStarts != null && foldedInput.Length >= 1 && TryMatchUnigram<OrdinalCasePolicy>(arena, foldedInput, ref asciiState, out patternId))
+            return true;
+
+        if (_unicodeFallback != null)
+        {
+            for (int i = 0; i < _unicodeFallback.Length; i++)
+            {
+                var (pid, matcher) = _unicodeFallback[i];
+                if (matcher.IsMatch(originalInput, WildcardEncoding.Utf8))
+                {
+                    patternId = pid;
+                    return true;
+                }
+            }
+        }
+
+        patternId = -1;
+        return false;
     }
 
 #if NET10_0_OR_GREATER
