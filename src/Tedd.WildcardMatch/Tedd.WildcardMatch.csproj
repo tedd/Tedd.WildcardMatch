@@ -15,7 +15,7 @@ Website &amp; benchmarks: https://tedd.no/Tedd.WildcardMatch/
 GitHub: https://github.com/tedd/Tedd.WildcardMatch</Description>
 		<PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
 		<PackageTags>wildcard;matching;pattern;star;questionmark;span;utf8;simd;radix-tree;wildcardset;multi-pattern;performance</PackageTags>
-		<Version>2.5.0</Version>
+		<Version>2.6.0</Version>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 		<PackageProjectUrl>https://tedd.no/Tedd.WildcardMatch/</PackageProjectUrl>
 		<RepositoryUrl>https://github.com/tedd/Tedd.WildcardMatch.git</RepositoryUrl>
