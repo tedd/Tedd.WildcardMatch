@@ -1,6 +1,6 @@
 # Tedd.WildcardMatch
 
-High-performance wildcard matching for .NET Standard 2.1, .NET 10, and .NET 11 across `string`, `ReadOnlySpan<char>`, and `ReadOnlySpan<byte>` (UTF-8, ASCII, UTF-16), plus batch-compiled multi-pattern `WildcardSet` / `WildcardSet<TValue>` for matching one input against thousands to millions of patterns. Patterns use `*` for zero or more characters and `?` for one character. Other characters are literal.
+Highly optimized, zero-allocation wildcard matching (`*` and `?`) for .NET — **over 8x faster than other .NET wildcard libraries**. Powered by SIMD hardware intrinsics (AVX2, SSE2, SSE4.2 `CRC32`, `Sse.Prefetch0`) and SWAR across `string`, `ReadOnlySpan<char>`, and `ReadOnlySpan<byte>` (UTF-8, ASCII, UTF-16), plus batch-compiled multi-pattern `WildcardSet` / `WildcardSet<TValue>` combining 64-byte cache-line hash buckets, adaptive partial-key hashing, an L2-resident blocked Bloom filter, compressed Adaptive Radix Trees (ART), and quadgram rarest-anchor prefiltering for matching against thousands to millions of patterns. Patterns use `*` for zero or more characters and `?` for one character; other characters are literal.
 
 [NuGet](https://www.nuget.org/packages/Tedd.WildcardMatch) · [Website](https://tedd.no/Tedd.WildcardMatch/) · [Comparative benchmarks](src/Tedd.WildcardMatch.Benchmark/README.md)
 

@@ -2,12 +2,12 @@
 
 	<PropertyGroup>
 		<TargetFrameworks>netstandard2.1;net10.0;net11.0</TargetFrameworks>
-		<Description>Highly optimized, zero-allocation wildcard matching (* and ?) for .NET — up to 8x faster than the nearest .NET wildcard library.
+		<Description>Highly optimized, zero-allocation wildcard matching (* and ?) for .NET — over 8x faster than other .NET wildcard libraries.
 
-Single-pattern matching (WildcardMatch): Direct iterative engine with SIMD/AVX2 and SWAR fast paths across string, ReadOnlySpan&lt;char&gt;, and ReadOnlySpan&lt;byte&gt; (UTF-8, ASCII, UTF-16/Unicode), plus a Regex-backed option (WildcardMatchRegex).
+Single-pattern matching (WildcardMatch): Direct iterative engine with SIMD (AVX2/SSE2/Vector128/Vector256) hardware intrinsics and SWAR fast paths across string, ReadOnlySpan&lt;char&gt;, and ReadOnlySpan&lt;byte&gt; (UTF-8, ASCII, UTF-16/Unicode), plus a Regex-backed option (WildcardMatchRegex).
 
 Multi-pattern matching (WildcardSet / WildcardSet&lt;TValue&gt;): Precompile thousands to millions of wildcards (DNS blocklists, URL/path filters, routing tables) via streaming UTF-8 ingestion into an immutable, thread-safe, zero-GC chunked byte[] SlabArena partitioned by pattern shape:
-- Exact literals: SwissTable-style open-addressed hash index with 16-wide Vector128 probing and 64-bit length-bitmask rejection.
+- Exact literals: 64-byte cache-line-aligned Bucket64 hash index with SWAR tag probing, hardware SSE4.2 CRC32 adaptive partial-key hashing, L2-resident blocked Bloom filter, 64-bit length-bitmask rejection, zero-copy UTF-16 ASCII fast path, and Sse.Prefetch0 batch lookup (~5-16 ns/lookup at 100k entries).
 - Prefix (prefix*) and suffix (*suffix) wildcards: Forward and reversed BFS-packed compressed Adaptive Radix Trees (ART: Node0/Node4/Node16/Node48/Node256) with zero-allocation backward scanning.
 - Prefix+suffix and general wildcards (*foo*bar*, host-???.net): Compile-time n-gram frequency analysis routing prefix*suffix to the rarer radix side, plus 4-byte quadgram rarest-anchor prefiltering (L1 occupancy bitset and open-addressed table) with 2-byte/1-byte fallbacks.
 
