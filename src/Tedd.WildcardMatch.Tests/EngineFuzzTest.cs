@@ -169,13 +169,11 @@ public class EngineFuzzTest
                 var prepared = new WildcardMatch(pattern.AsSpan(), WildcardOptions.IgnoreCase);
                 foreach (char other in new[] { c, char.ToLowerInvariant(c), char.ToUpperInvariant(c), char.ToLower(c), char.ToUpper(c) })
                 {
-#if !NET10_0_OR_GREATER
-                    // On .NET 8 with newer OS ICU (e.g. Ubuntu 26.04 / Unicode 16), OS ICU case-folds code points
-                    // that were unassigned in .NET 8's static Unicode 15 RegexCaseEquivalences table (e.g. U+A7DC).
+                    // When OS ICU is newer than the runtime's static RegexCaseEquivalences table
+                    // (e.g. Ubuntu 26.04 ICU / Unicode 17 on .NET 8/10), skip code points unassigned in CharUnicodeInfo.
                     if (CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.OtherNotAssigned ||
                         CharUnicodeInfo.GetUnicodeCategory(other) == UnicodeCategory.OtherNotAssigned)
                         continue;
-#endif
                     string input = other.ToString();
                     Assert.True(regex.IsMatch(input) == WildcardMatch.IsMatch(input, pattern, true), $"culture={culture}, pattern=U+{code:X4}, input=U+{(int)other:X4}");
                     bool expected = regex.IsMatch(input);
