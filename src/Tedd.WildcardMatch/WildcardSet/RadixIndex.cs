@@ -43,17 +43,21 @@ internal sealed class RadixIndex
     internal readonly struct BuildItem
     {
         internal readonly uint SrcAddr;
+        internal readonly int SrcOffset;
         internal readonly int Length;
         internal readonly int PatternId;
         internal readonly uint OtherSrcAddr;
+        internal readonly int OtherSrcOffset;
         internal readonly int OtherLength;
 
-        internal BuildItem(uint srcAddr, int length, int patternId, uint otherSrcAddr = 0, int otherLength = 0)
+        internal BuildItem(uint srcAddr, int srcOffset, int length, int patternId, uint otherSrcAddr = 0, int otherSrcOffset = 0, int otherLength = 0)
         {
             SrcAddr = srcAddr;
+            SrcOffset = srcOffset;
             Length = length;
             PatternId = patternId;
             OtherSrcAddr = otherSrcAddr;
+            OtherSrcOffset = otherSrcOffset;
             OtherLength = otherLength;
         }
     }
@@ -135,7 +139,7 @@ internal sealed class RadixIndex
         ReadOnlySpan<BuildItem> items,
         bool reversed,
         bool asciiIgnoreCase,
-        SlabArenaWriter staging)
+        PatternSource source)
     {
         int n = items.Length;
         if (n == 0)
@@ -167,14 +171,14 @@ internal sealed class RadixIndex
                 int len = item.Length;
                 if (len > 0)
                 {
-                    ReadOnlySpan<byte> raw = staging.GetStagingSpan(item.SrcAddr, len);
+                    ReadOnlySpan<byte> raw = source.GetSpan(item.SrcAddr, item.SrcOffset, len);
                     NormalizeKeyInto(raw, keyBuf.AsSpan(keyPos, len), reversed, asciiIgnoreCase);
                 }
 
                 uint otherArenaAddr = 0;
                 if (item.OtherLength > 0)
                 {
-                    ReadOnlySpan<byte> rawOther = staging.GetStagingSpan(item.OtherSrcAddr, item.OtherLength);
+                    ReadOnlySpan<byte> rawOther = source.GetSpan(item.OtherSrcAddr, item.OtherSrcOffset, item.OtherLength);
                     otherArenaAddr = WriteNormalizedOther(arena, rawOther, asciiIgnoreCase);
                 }
 

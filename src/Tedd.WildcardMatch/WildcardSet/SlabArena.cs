@@ -153,10 +153,49 @@ internal sealed class SlabArenaWriter
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ReadOnlySpan<byte> GetStagingSpan(uint address, int offset, int length)
+    {
+        int slabIndex = (int)(address >> _wordShift);
+        int byteOffset = (int)((address & ((1u << _wordShift) - 1u)) << 2) + offset;
+        return new ReadOnlySpan<byte>(_slabs[slabIndex], byteOffset, length);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal Span<byte> GetWritableSpan(uint address, int length)
     {
         int slabIndex = (int)(address >> _wordShift);
         int byteOffset = (int)((address & ((1u << _wordShift) - 1u)) << 2);
         return new Span<byte>(_slabs[slabIndex], byteOffset, length);
+    }
+}
+
+/// <summary>
+/// Zero-overhead view over either a SlabArenaWriter or a contiguous ReadOnlySpan&lt;byte&gt;
+/// so index builders read source slices without intermediate staging copies.
+/// </summary>
+internal readonly ref struct PatternSource
+{
+    private readonly SlabArenaWriter? _staging;
+    private readonly ReadOnlySpan<byte> _flat;
+
+    internal PatternSource(SlabArenaWriter staging)
+    {
+        _staging = staging;
+        _flat = default;
+    }
+
+    internal PatternSource(ReadOnlySpan<byte> flat)
+    {
+        _staging = null;
+        _flat = flat;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ReadOnlySpan<byte> GetSpan(uint addrOrOffset, int byteOffset, int length)
+    {
+        if (length == 0) return ReadOnlySpan<byte>.Empty;
+        return _staging != null
+            ? _staging.GetStagingSpan(addrOrOffset, byteOffset, length)
+            : _flat.Slice((int)addrOrOffset + byteOffset, length);
     }
 }

@@ -41,7 +41,7 @@ internal sealed class ExactHashIndex
         _mask = mask;
     }
 
-    internal static ExactHashIndex Build(SlabArenaWriter arena, ReadOnlySpan<(uint SrcAddr, int Length, int PatternId)> items, bool asciiIgnoreCase, SlabArenaWriter staging)
+    internal static ExactHashIndex Build(SlabArenaWriter arena, ReadOnlySpan<(uint SrcAddr, int Length, int PatternId)> items, bool asciiIgnoreCase, PatternSource source)
     {
         int capacity = 16;
         int target = (int)(((long)items.Length * 4 + 2) / 3);
@@ -56,7 +56,7 @@ internal sealed class ExactHashIndex
         for (int i = 0; i < items.Length; i++)
         {
             var (srcAddr, length, patternId) = items[i];
-            ReadOnlySpan<byte> raw = length == 0 ? ReadOnlySpan<byte>.Empty : staging.GetStagingSpan(srcAddr, length);
+            ReadOnlySpan<byte> raw = source.GetSpan(srcAddr, 0, length);
 
             uint dstAddr;
             ulong hash;

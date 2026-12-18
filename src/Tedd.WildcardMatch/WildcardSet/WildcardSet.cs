@@ -110,9 +110,7 @@ public sealed unsafe class WildcardSet
     /// <summary>Compiles a span of pattern strings into an immutable <see cref="WildcardSet"/>.</summary>
     public static WildcardSet Create(ReadOnlySpan<string> patterns, WildcardOptions options = WildcardOptions.None)
     {
-        var builder = new WildcardSetBuilder(options);
-        builder.AddRange(patterns);
-        return builder.Compile();
+        return WildcardSetBuilder.CompileStrings(patterns, options);
     }
 
     /// <summary>
@@ -121,9 +119,7 @@ public sealed unsafe class WildcardSet
     /// </summary>
     public static WildcardSet CreateDelimited(ReadOnlySpan<byte> utf8Patterns, byte delimiter = (byte)'\n', WildcardOptions options = WildcardOptions.None)
     {
-        var builder = new WildcardSetBuilder(options);
-        builder.AddDelimited(utf8Patterns, delimiter);
-        return builder.Compile();
+        return WildcardSetBuilder.CompileDelimited(utf8Patterns, delimiter, options);
     }
 
     /// <summary>Compiles a sequence of pattern/value pairs into an immutable <see cref="WildcardSet{TValue}"/>.</summary>

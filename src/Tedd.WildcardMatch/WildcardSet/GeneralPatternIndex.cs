@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 
@@ -93,7 +94,7 @@ internal sealed class GeneralPatternIndex
         ReadOnlySpan<BuildItem> items,
         List<(int PatternId, WildcardMatch Matcher)>? unicodeFallback,
         WildcardOptions options,
-        SlabArenaWriter staging)
+        PatternSource source)
     {
         var records = new PatternRecord[items.Length];
         int[]? bigramCounts = null;
@@ -102,92 +103,115 @@ internal sealed class GeneralPatternIndex
         int unigramTotal = 0;
         int unanchoredTotal = 0;
 
-        for (int i = 0; i < items.Length; i++)
+        try
         {
-            BuildItem item = items[i];
-            ReadOnlySpan<byte> raw = staging.GetStagingSpan(item.SrcAddr, item.Length);
-            uint addr = arena.WriteBytes(raw);
-            records[i] = new PatternRecord(addr, item.Length, item.PatternId, item.MinLength);
-
-            if (item.AnchorLen == 2)
-            {
-                bigramCounts ??= new int[BigramBuckets];
-                bigramCounts[HashBigram(item.Anchor0, item.Anchor1)]++;
-                bigramTotal++;
-            }
-            else if (item.AnchorLen == 1)
-            {
-                unigramCounts ??= new int[256];
-                unigramCounts[item.Anchor0]++;
-                unigramTotal++;
-            }
-            else
-            {
-                unanchoredTotal++;
-            }
-        }
-
-        int[]? bigramStarts = null;
-        int[]? bigramPostings = null;
-        if (bigramTotal > 0)
-        {
-            bigramStarts = new int[BigramBuckets + 1];
-            for (int b = 0; b < BigramBuckets; b++)
-                bigramStarts[b + 1] = bigramStarts[b] + bigramCounts![b];
-            bigramPostings = new int[bigramTotal];
-            int[] cursors = new int[BigramBuckets];
-            Array.Copy(bigramStarts, cursors, BigramBuckets);
             for (int i = 0; i < items.Length; i++)
             {
-                if (items[i].AnchorLen == 2)
+                BuildItem item = items[i];
+                ReadOnlySpan<byte> raw = source.GetSpan(item.SrcAddr, 0, item.Length);
+                uint addr = arena.WriteBytes(raw);
+                records[i] = new PatternRecord(addr, item.Length, item.PatternId, item.MinLength);
+
+                if (item.AnchorLen == 2)
                 {
-                    int h = HashBigram(items[i].Anchor0, items[i].Anchor1);
-                    bigramPostings[cursors[h]++] = i;
+                    if (bigramCounts == null)
+                    {
+                        bigramCounts = ArrayPool<int>.Shared.Rent(BigramBuckets);
+                        Array.Clear(bigramCounts, 0, BigramBuckets);
+                    }
+                    bigramCounts[HashBigram(item.Anchor0, item.Anchor1)]++;
+                    bigramTotal++;
+                }
+                else if (item.AnchorLen == 1)
+                {
+                    if (unigramCounts == null)
+                    {
+                        unigramCounts = ArrayPool<int>.Shared.Rent(256);
+                        Array.Clear(unigramCounts, 0, 256);
+                    }
+                    unigramCounts[item.Anchor0]++;
+                    unigramTotal++;
+                }
+                else
+                {
+                    unanchoredTotal++;
                 }
             }
-        }
 
-        int[]? unigramStarts = null;
-        int[]? unigramPostings = null;
-        if (unigramTotal > 0)
-        {
-            unigramStarts = new int[257];
-            for (int b = 0; b < 256; b++)
-                unigramStarts[b + 1] = unigramStarts[b] + unigramCounts![b];
-            unigramPostings = new int[unigramTotal];
-            int[] cursors = new int[256];
-            Array.Copy(unigramStarts, cursors, 256);
-            for (int i = 0; i < items.Length; i++)
+            int[]? bigramStarts = null;
+            int[]? bigramPostings = null;
+            if (bigramTotal > 0)
             {
-                if (items[i].AnchorLen == 1)
+                bigramStarts = new int[BigramBuckets + 1];
+                for (int b = 0; b < BigramBuckets; b++)
+                    bigramStarts[b + 1] = bigramStarts[b] + bigramCounts![b];
+                bigramPostings = new int[bigramTotal];
+                int[] cursors = ArrayPool<int>.Shared.Rent(BigramBuckets);
+                try
                 {
-                    byte b0 = items[i].Anchor0;
-                    unigramPostings[cursors[b0]++] = i;
+                    Array.Copy(bigramStarts, cursors, BigramBuckets);
+                    for (int i = 0; i < items.Length; i++)
+                    {
+                        if (items[i].AnchorLen == 2)
+                        {
+                            int h = HashBigram(items[i].Anchor0, items[i].Anchor1);
+                            bigramPostings[cursors[h]++] = i;
+                        }
+                    }
+                }
+                finally
+                {
+                    ArrayPool<int>.Shared.Return(cursors);
                 }
             }
-        }
 
-        int[]? unanchored = null;
-        if (unanchoredTotal > 0)
-        {
-            unanchored = new int[unanchoredTotal];
-            int idx = 0;
-            for (int i = 0; i < items.Length; i++)
+            int[]? unigramStarts = null;
+            int[]? unigramPostings = null;
+            if (unigramTotal > 0)
             {
-                if (items[i].AnchorLen == 0)
-                    unanchored[idx++] = i;
+                unigramStarts = new int[257];
+                for (int b = 0; b < 256; b++)
+                    unigramStarts[b + 1] = unigramStarts[b] + unigramCounts![b];
+                unigramPostings = new int[unigramTotal];
+                Span<int> cursors = stackalloc int[256];
+                unigramStarts.AsSpan(0, 256).CopyTo(cursors);
+                for (int i = 0; i < items.Length; i++)
+                {
+                    if (items[i].AnchorLen == 1)
+                    {
+                        byte b0 = items[i].Anchor0;
+                        unigramPostings[cursors[b0]++] = i;
+                    }
+                }
             }
-        }
 
-        return new GeneralPatternIndex(
-            options,
-            records,
-            bigramStarts,
-            bigramPostings,
-            unigramStarts,
-            unigramPostings,
-            unanchored,
-            unicodeFallback != null && unicodeFallback.Count > 0 ? unicodeFallback.ToArray() : null);
+            int[]? unanchored = null;
+            if (unanchoredTotal > 0)
+            {
+                unanchored = new int[unanchoredTotal];
+                int idx = 0;
+                for (int i = 0; i < items.Length; i++)
+                {
+                    if (items[i].AnchorLen == 0)
+                        unanchored[idx++] = i;
+                }
+            }
+
+            return new GeneralPatternIndex(
+                options,
+                records,
+                bigramStarts,
+                bigramPostings,
+                unigramStarts,
+                unigramPostings,
+                unanchored,
+                unicodeFallback != null && unicodeFallback.Count > 0 ? unicodeFallback.ToArray() : null);
+        }
+        finally
+        {
+            if (bigramCounts != null) ArrayPool<int>.Shared.Return(bigramCounts);
+            if (unigramCounts != null) ArrayPool<int>.Shared.Return(unigramCounts);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
