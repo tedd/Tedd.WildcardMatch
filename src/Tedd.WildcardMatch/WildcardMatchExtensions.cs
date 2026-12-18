@@ -28,6 +28,30 @@ namespace Tedd;
         /// <summary>Matches a mutable input slice with explicit matching options.</summary>
         public static bool IsWildcardMatch(this Span<char> input, ReadOnlySpan<char> wildcard, WildcardOptions options) => WildcardMatch.IsMatch(input, wildcard, options);
 
+        /// <summary>Matches borrowed byte slices using the specified encoding (UTF-8 by default).</summary>
+        public static bool IsWildcardMatch(this ReadOnlySpan<byte> input, ReadOnlySpan<byte> wildcard, bool ignoreCase = false, WildcardEncoding encoding = WildcardEncoding.Utf8) =>
+            WildcardMatch.IsMatch(input, wildcard, ignoreCase, encoding);
+
+        /// <summary>Matches borrowed byte slices using the specified encoding.</summary>
+        public static bool IsWildcardMatch(this ReadOnlySpan<byte> input, ReadOnlySpan<byte> wildcard, WildcardEncoding encoding) =>
+            WildcardMatch.IsMatch(input, wildcard, encoding);
+
+        /// <summary>Matches borrowed byte slices with explicit matching options and encoding (UTF-8 by default).</summary>
+        public static bool IsWildcardMatch(this ReadOnlySpan<byte> input, ReadOnlySpan<byte> wildcard, WildcardOptions options, WildcardEncoding encoding = WildcardEncoding.Utf8) =>
+            WildcardMatch.IsMatch(input, wildcard, options, encoding);
+
+        /// <summary>Matches a mutable byte slice without changing its contents (UTF-8 by default).</summary>
+        public static bool IsWildcardMatch(this Span<byte> input, ReadOnlySpan<byte> wildcard, bool ignoreCase = false, WildcardEncoding encoding = WildcardEncoding.Utf8) =>
+            WildcardMatch.IsMatch(input, wildcard, ignoreCase, encoding);
+
+        /// <summary>Matches a mutable byte slice using the specified encoding.</summary>
+        public static bool IsWildcardMatch(this Span<byte> input, ReadOnlySpan<byte> wildcard, WildcardEncoding encoding) =>
+            WildcardMatch.IsMatch(input, wildcard, encoding);
+
+        /// <summary>Matches a mutable byte slice with explicit matching options and encoding (UTF-8 by default).</summary>
+        public static bool IsWildcardMatch(this Span<byte> input, ReadOnlySpan<byte> wildcard, WildcardOptions options, WildcardEncoding encoding = WildcardEncoding.Utf8) =>
+            WildcardMatch.IsMatch(input, wildcard, options, encoding);
+
         /// <summary>Matches using the Regex-backed engine.</summary>
         public static bool IsWildcardMatchRegex(this string input, string wildcard, bool ignoreCase = false) => WildcardMatchRegex.IsMatch(input, wildcard, ignoreCase);
     }

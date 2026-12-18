@@ -73,7 +73,7 @@ internal static partial class WildcardEngine
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static char Fold(char value, int behavior)
+    internal static char Fold(char value, int behavior)
     {
         // Regex uses Unicode lowercase mappings, with special I equivalence groups.
         // Uppercase/OrdinalIgnoreCase equate additional characters (e.g. long s).

@@ -65,6 +65,20 @@ bool second = input.IsWildcardMatch(pattern);
 bool third = matcher.IsMatch(input);
 ```
 
+Match encoded byte slices (`ReadOnlySpan<byte>` / `Span<byte>`) directly without allocating strings, using `WildcardEncoding` (`Utf8` by default, `Ascii`, `Utf16` / `Unicode`, or `Utf16BigEndian`):
+
+```csharp
+ReadOnlySpan<byte> utf8Input = "café-01.txt"u8;
+ReadOnlySpan<byte> utf8Pattern = "caf?-??.txt"u8;
+
+bool utf8 = WildcardMatch.IsMatch(utf8Input, utf8Pattern); // default: WildcardEncoding.Utf8
+bool ascii = WildcardMatch.IsMatch("report-01.txt"u8, "report-??.txt"u8, WildcardEncoding.Ascii);
+bool ext = utf8Input.IsWildcardMatch(utf8Pattern, ignoreCase: true);
+
+var byteMatcher = new WildcardMatch(utf8Pattern); // reusable across UTF-8, ASCII, UTF-16, string, and char spans
+bool reused = byteMatcher.IsMatch(utf8Input);
+```
+
 Static span calls borrow both slices; reusable matchers borrow the input for each call. Ordinary matching does not materialize strings. `Span<char>` converts to `ReadOnlySpan<char>` and supports the extension method directly; `ReadOnlyMemory<char>` callers use `.Span`. The caller must keep the underlying buffers stable during a match. Default spans represent empty text.
 
 Constructors accept span patterns and copy them once into owned strings. Subsequent changes to the source buffer do not change the matcher. A timeout creates strings for the exception's input and pattern diagnostics. On .NET 11, numeric `IgnorePatternWhitespace` options with vertical tabs require normalization scratch: bounded stack storage for small patterns and pooled storage for larger ones.
@@ -104,6 +118,8 @@ In v2.4.0 (measured on .NET 10.0.16, AMD Ryzen 9 5950X, BenchmarkDotNet 0.15.8, 
 | Question marks | `report-??.txt` | **6.01 ns** | 23.66 ns | 27.56 ns | 106.46 ns | 42.87 ns |
 | Multiple stars | `*a?c*e*` | **10.70 ns** | 48.61 ns | 79.38 ns | 92.50 ns | 180.68 ns |
 | Long text (>1,000 chars) | `*alpha*beta??*omega*` | **241.63 ns** | 299.13 ns | 9,745.37 ns | 381.31 ns | 16,604.89 ns |
+
+v2.5.0 adds direct `ReadOnlySpan<byte>` / `Span<byte>` overloads and constructors to `WildcardMatch` and `WildcardMatchExtensions` with `WildcardEncoding` (`Utf8` default, `Ascii`, `Utf16` / `Unicode`, and `Utf16BigEndian`), backed by lazily compiled SIMD/SWAR byte plans (`FixedBytePattern`, `ShortBytePattern`, `CompiledByteSegments`), zero-copy UTF-16LE casting, and zero-allocation UTF-8 rune matching.
 
 v2.4.0 also adds borrow-free 64-bit/32-bit SWAR matching for short fixed patterns (1–7 chars), AVX2 `Vector256` dual-anchor and static fixed-pattern matching, direct 128-entry ASCII lookup tables in `ShortPattern`, zero-allocation `stackalloc`/`ArrayPool` translation in `WildcardRegex`, and vectorized/zero-overhead ASCII `IgnoreCase` fast paths across literal, fixed, short, segment, and static matchers (up to 37.8× faster on ASCII case-insensitive wildcard workloads in DotNetLab steady-state measurements).
 

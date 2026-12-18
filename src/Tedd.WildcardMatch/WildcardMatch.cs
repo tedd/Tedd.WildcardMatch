@@ -26,6 +26,7 @@ public unsafe class WildcardMatch
     private readonly int _prefix = -1, _suffix = -1;
     private readonly string _matchPattern;
     private string? _wildcardRegex;
+    private ByteMatcher? _byteMatcher;
 
     /// <summary>The original wildcard pattern.</summary>
     public string Wildcard { get; private set; }
@@ -79,6 +80,18 @@ public unsafe class WildcardMatch
             wildcard.IndexOfAny('*', '?') < 0, WildcardEngine.InfiniteTimeout, null);
     }
 
+    /// <summary>Matches borrowed byte slices using the specified encoding (UTF-8 by default).</summary>
+    public static bool IsMatch(ReadOnlySpan<byte> input, ReadOnlySpan<byte> wildcard, bool ignoreCase = false, WildcardEncoding encoding = WildcardEncoding.Utf8) =>
+        ByteWildcardEngine.IsMatchStatic(input, wildcard, ignoreCase ? WildcardOptions.IgnoreCase : WildcardOptions.None, encoding);
+
+    /// <summary>Matches borrowed byte slices using the specified encoding.</summary>
+    public static bool IsMatch(ReadOnlySpan<byte> input, ReadOnlySpan<byte> wildcard, WildcardEncoding encoding) =>
+        ByteWildcardEngine.IsMatchStatic(input, wildcard, WildcardOptions.None, encoding);
+
+    /// <summary>Matches borrowed byte slices with explicit options and encoding (UTF-8 by default).</summary>
+    public static bool IsMatch(ReadOnlySpan<byte> input, ReadOnlySpan<byte> wildcard, WildcardOptions options, WildcardEncoding encoding = WildcardEncoding.Utf8) =>
+        ByteWildcardEngine.IsMatchStatic(input, wildcard, options, encoding);
+
     private static bool MatchNormalized(ReadOnlySpan<char> input, ReadOnlySpan<char> wildcard, WildcardOptions options)
     {
         // .NET 11 x-mode ignores VT. Bound stack use to 512 bytes; larger
@@ -115,6 +128,18 @@ public unsafe class WildcardMatch
 
     /// <summary>Copies the pattern slice and configures a cooperative per-call timeout.</summary>
     public WildcardMatch(ReadOnlySpan<char> wildcard, WildcardOptions options, TimeSpan timeout) : this(wildcard.ToString(), options, timeout) { }
+
+    /// <summary>Creates a reusable matcher from an encoded byte pattern slice (UTF-8 by default).</summary>
+    public WildcardMatch(ReadOnlySpan<byte> wildcard, WildcardEncoding encoding = WildcardEncoding.Utf8)
+        : this(ByteWildcardEngine.DecodePattern(wildcard, encoding), WildcardOptions.None, WildcardEngine.InfiniteTimeout) { }
+
+    /// <summary>Creates a reusable matcher from an encoded byte pattern slice with explicit options (UTF-8 by default).</summary>
+    public WildcardMatch(ReadOnlySpan<byte> wildcard, WildcardOptions options, WildcardEncoding encoding = WildcardEncoding.Utf8)
+        : this(ByteWildcardEngine.DecodePattern(wildcard, encoding), options, WildcardEngine.InfiniteTimeout) { }
+
+    /// <summary>Creates a reusable matcher from an encoded byte pattern slice with explicit options and cooperative timeout (UTF-8 by default).</summary>
+    public WildcardMatch(ReadOnlySpan<byte> wildcard, WildcardOptions options, TimeSpan timeout, WildcardEncoding encoding = WildcardEncoding.Utf8)
+        : this(ByteWildcardEngine.DecodePattern(wildcard, encoding), options, timeout) { }
 
     /// <summary>Creates a matcher with a cooperative per-call timeout.</summary>
     /// <remarks>Compiled and RightToLeft preserve Boolean results without changing execution strategy.</remarks>
@@ -289,6 +314,29 @@ public unsafe class WildcardMatch
 #endif
         return WildcardEngine.IsMatch(input, _matchPattern.AsSpan(), _options, _caseBehavior, _literal, _timeout,
             Wildcard, _prefix, _suffix, _leadingQuestions);
+    }
+
+    /// <summary>Matches a borrowed byte slice using the specified encoding (UTF-8 by default).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool IsMatch(ReadOnlySpan<byte> input, WildcardEncoding encoding = WildcardEncoding.Utf8)
+    {
+        if ((uint)encoding <= (uint)WildcardEncoding.Ascii)
+            return GetByteMatcher().IsMatch(this, input, encoding);
+        if (encoding == WildcardEncoding.Utf16)
+            return ByteWildcardEngine.MatchUtf16Instance(this, input);
+        if (encoding == WildcardEncoding.Utf16BigEndian)
+            return ByteWildcardEngine.MatchUtf16BigEndianInstance(this, input);
+        return ByteWildcardEngine.ThrowInvalidEncoding(encoding);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ByteMatcher GetByteMatcher() => Volatile.Read(ref _byteMatcher) ?? InitializeByteMatcher();
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ByteMatcher InitializeByteMatcher()
+    {
+        var created = new ByteMatcher(_matchPattern, _options, _caseBehavior, _timeout);
+        return Interlocked.CompareExchange(ref _byteMatcher, created, null) ?? created;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
