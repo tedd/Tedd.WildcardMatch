@@ -1,0 +1,743 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Text;
+using Xunit;
+
+namespace Tedd.WildcardMatchTests;
+
+public class WildcardSetTest
+{
+    private static byte[] Utf8(string s) => Encoding.UTF8.GetBytes(s);
+
+    // -------------------------------------------------------------------------
+    // 1. SlabArena & SlabArenaWriter unit tests
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void SlabArena_SingleSlabGrowthAndTrim()
+    {
+        // Small initial capacity (< 64 clamps to 64), grows geometrically within slab 0.
+        var writer = new SlabArenaWriter(slabByteShift: 10, initialCapacity: 16);
+        uint a1 = writer.WriteBytes("hello"u8);
+        uint a2 = writer.Allocate(0, out Span<byte> emptySpan); // 0-byte allocation aligns to 4
+        Assert.Equal(0, emptySpan.Length);
+
+        byte[] big = new byte[200];
+        for (int i = 0; i < big.Length; i++) big[i] = (byte)(i & 0xFF);
+        uint a3 = writer.WriteBytes(big);
+
+        Assert.Equal("hello", Encoding.UTF8.GetString(writer.GetStagingSpan(a1, 5)));
+
+        SlabArena arena = writer.Build();
+        Assert.Equal(1, arena.SlabCount);
+        Assert.Equal("hello", Encoding.UTF8.GetString(arena.GetSpan(a1, 5)));
+        Assert.True(arena.GetSpan(a3, big.Length).SequenceEqual(big));
+        Assert.True(arena.GetTailSpan(a1).Length >= 5);
+        Assert.NotEqual(SlabArena.NullAddress, a2);
+    }
+
+    [Fact]
+    public void SlabArena_MultiSlabSpilloverAndInitialCapacityClamp()
+    {
+        // Slab size = 1 << 8 = 256 bytes. Initial capacity > slabSize clamps to slabSize.
+        var writer = new SlabArenaWriter(slabByteShift: 8, initialCapacity: 1024);
+        var addrs = new List<(uint Addr, byte Fill)>();
+
+        for (int i = 0; i < 10; i++)
+        {
+            byte[] block = new byte[60];
+            Array.Fill(block, (byte)(i + 1));
+            addrs.Add((writer.WriteBytes(block), (byte)(i + 1)));
+        }
+
+        SlabArena arena = writer.Build();
+        Assert.True(arena.SlabCount >= 3);
+        foreach (var (addr, fill) in addrs)
+        {
+            ReadOnlySpan<byte> span = arena.GetSpan(addr, 60);
+            for (int i = 0; i < 60; i++)
+                Assert.Equal(fill, span[i]);
+        }
+    }
+
+    [Fact]
+    public void SlabArena_SmallFirstSlabSpillsToSecondSlabWhenRecordExceedsRemaining()
+    {
+        // Slab size = 256 bytes, initialCapacity = 64. Write 180 bytes (grows slab 0 to 256),
+        // then write 120 bytes (cannot fit in 256 -> spills to slab 1).
+        var writer = new SlabArenaWriter(slabByteShift: 8, initialCapacity: 64);
+        uint a1 = writer.WriteBytes(new byte[180]);
+        uint a2 = writer.WriteBytes(new byte[120]);
+        SlabArena arena = writer.Build();
+        Assert.Equal(2, arena.SlabCount);
+        Assert.Equal(180, arena.GetSpan(a1, 180).Length);
+        Assert.Equal(120, arena.GetSpan(a2, 120).Length);
+    }
+
+    [Fact]
+    public void SlabArena_SmallFirstSlabExceedingSlabSizeOnSingleGrowthSpillsToSecondSlab()
+    {
+        // Slab size = 128 bytes, initialCapacity = 64.
+        // Write 56 bytes (offset = 4 + 56 = 60 <= 64). Next write 100 bytes: 60 + 100 = 160 > 128!
+        // Forces slab 0 to resize to 128 and starts slab 1.
+        var writer = new SlabArenaWriter(slabByteShift: 7, initialCapacity: 64);
+        uint a1 = writer.WriteBytes(new byte[56]);
+        uint a2 = writer.WriteBytes(new byte[100]);
+        SlabArena arena = writer.Build();
+        Assert.Equal(2, arena.SlabCount);
+        Assert.Equal(56, arena.GetSpan(a1, 56).Length);
+        Assert.Equal(100, arena.GetSpan(a2, 100).Length);
+    }
+
+    [Fact]
+    public void SlabArena_ExactFullLastSlabRequiresNoTrim()
+    {
+        // Slab size = 64 bytes. Reserve 4 bytes -> 60 bytes remaining. Write 60 bytes -> offset == 64.
+        var writer = new SlabArenaWriter(slabByteShift: 6, initialCapacity: 64);
+        uint a1 = writer.WriteBytes(new byte[60]);
+        SlabArena arena = writer.Build();
+        Assert.Equal(1, arena.SlabCount);
+        Assert.Equal(60, arena.GetSpan(a1, 60).Length);
+    }
+
+    [Fact]
+    public void SlabArena_OversizedRecordThrows()
+    {
+        var writer = new SlabArenaWriter(slabByteShift: 7, initialCapacity: 64);
+        Assert.Throws<ArgumentOutOfRangeException>(() => writer.Allocate(200, out _));
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Empty set, argument validation, and builder streaming APIs
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void EmptySet_AllLookupsReturnFalseOrEmpty()
+    {
+        var builder = new WildcardSetBuilder();
+        Assert.Equal(0, builder.Count);
+        Assert.Equal(WildcardOptions.None, builder.Options);
+
+        WildcardSet set = builder.Compile();
+        Assert.Equal(0, set.Count);
+        Assert.Equal(WildcardOptions.None, set.Options);
+
+        Assert.False(set.IsMatch("anything"));
+        Assert.False(set.IsMatch("anything".AsSpan()));
+        Assert.False(set.IsMatch("anything"u8));
+
+        Assert.False(set.TryMatch("anything", out int id1));
+        Assert.Equal(-1, id1);
+        Assert.False(set.TryMatch("anything".AsSpan(), out int id2));
+        Assert.Equal(-1, id2);
+        Assert.False(set.TryMatch("anything"u8, out int id3));
+        Assert.Equal(-1, id3);
+
+        Span<int> dest = stackalloc int[4];
+        Assert.Equal(0, set.MatchAll("anything".AsSpan(), dest));
+        Assert.Equal(0, set.MatchAll("anything"u8, dest));
+        Assert.Empty(set.EnumerateMatches("anything"));
+    }
+
+    [Fact]
+    public void ArgumentValidation_NullAndInvalidOptionsThrow()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new WildcardSetBuilder((WildcardOptions)0x10000));
+
+        var builder = new WildcardSetBuilder();
+        Assert.Throws<ArgumentNullException>(() => builder.Add((string)null!));
+        Assert.Throws<ArgumentNullException>(() => builder.AddRange((IEnumerable<string>)null!));
+        Assert.Throws<ArgumentNullException>(() => WildcardSet.Create((IEnumerable<string>)null!));
+        Assert.Throws<ArgumentNullException>(() => WildcardSet.Create<int>(null!));
+
+        WildcardSet set = WildcardSet.Create(new[] { "abc" });
+        Assert.Throws<ArgumentNullException>(() => set.IsMatch((string)null!));
+        Assert.Throws<ArgumentNullException>(() => set.TryMatch((string)null!, out _));
+        Assert.Throws<ArgumentNullException>(() => set.EnumerateMatches(null!));
+    }
+
+    [Fact]
+    public void Builder_AddDelimitedLfCrLfAndNullTerminated()
+    {
+        byte[] lfBuf = Utf8("exact.com\n*.ads.com\r\ntracker.*\nfinal-no-newline\r");
+        WildcardSet set = WildcardSet.CreateDelimited(lfBuf, (byte)'\n');
+        Assert.Equal(4, set.Count);
+        Assert.True(set.IsMatch("exact.com"));
+        Assert.True(set.IsMatch("sub.ads.com"));
+        Assert.True(set.IsMatch("tracker.io"));
+        Assert.True(set.IsMatch("final-no-newline"));
+        Assert.False(set.IsMatch("safe.org"));
+
+        byte[] nullBuf = Utf8("one.com\0*.two.com\0three.*\0");
+        WildcardSet nullSet = WildcardSet.CreateDelimited(nullBuf, (byte)'\0');
+        Assert.Equal(3, nullSet.Count);
+        Assert.True(nullSet.IsMatch("one.com"));
+        Assert.True(nullSet.IsMatch("a.two.com"));
+        Assert.True(nullSet.IsMatch("three.net"));
+        Assert.False(nullSet.IsMatch("four.net"));
+    }
+
+    [Fact]
+    public void Builder_MultiRoundStreamingChunksWithPartialLines()
+    {
+        string allLines = "alpha.com\r\n*.beta.com\ngamma.*\n*delta*\nepsilon\n";
+        byte[] full = Utf8(allLines);
+
+        var builder = new WildcardSetBuilder();
+        // Feed in tiny 7-byte chunks, carrying leftover partial bytes into the next chunk.
+        byte[] carry = Array.Empty<byte>();
+        int pos = 0;
+        while (pos < full.Length)
+        {
+            int take = Math.Min(7, full.Length - pos);
+            byte[] chunk = new byte[carry.Length + take];
+            Buffer.BlockCopy(carry, 0, chunk, 0, carry.Length);
+            Buffer.BlockCopy(full, pos, chunk, carry.Length, take);
+            pos += take;
+
+            builder.AddDelimited(chunk, (byte)'\n', out int consumed);
+            int rem = chunk.Length - consumed;
+            carry = rem > 0 ? chunk.AsSpan(consumed, rem).ToArray() : Array.Empty<byte>();
+        }
+        Assert.Empty(carry);
+        Assert.Equal(5, builder.Count);
+
+        WildcardSet set = builder.Compile();
+        Assert.True(set.IsMatch("alpha.com"));
+        Assert.True(set.IsMatch("x.beta.com"));
+        Assert.True(set.IsMatch("gamma.org"));
+        Assert.True(set.IsMatch("pre-delta-post"));
+        Assert.True(set.IsMatch("epsilon"));
+        Assert.False(set.IsMatch("omega"));
+    }
+
+    [Fact]
+    public void Builder_AddSpanAndLongPatternsExceedingStackBuffer()
+    {
+        string longExact = new string('a', 700);
+        string longPrefix = new string('b', 600) + "*";
+        string longSuffix = "*" + new string('c', 600);
+
+        var builder = new WildcardSetBuilder();
+        Assert.Equal(0, builder.Add(ReadOnlySpan<char>.Empty));
+        Assert.Equal(1, builder.Add(longExact.AsSpan()));
+        Assert.Equal(2, builder.Add(longPrefix.AsSpan()));
+        Assert.Equal(3, builder.Add(longSuffix.AsSpan()));
+
+        WildcardSet set = builder.Compile();
+        Assert.True(set.IsMatch(string.Empty));
+        Assert.True(set.IsMatch(ReadOnlySpan<char>.Empty));
+        Assert.True(set.IsMatch(ReadOnlySpan<byte>.Empty));
+        Assert.True(set.IsMatch(longExact));
+        Assert.True(set.IsMatch(longPrefix.TrimEnd('*') + "xyz"));
+        Assert.True(set.IsMatch("xyz" + longSuffix.TrimStart('*')));
+        Assert.False(set.IsMatch(new string('z', 700)));
+
+        Span<int> hits = stackalloc int[4];
+        Assert.Equal(1, set.MatchAll(ReadOnlySpan<char>.Empty, hits));
+        Assert.Equal(0, hits[0]);
+        Assert.Equal(1, set.MatchAll(longExact.AsSpan(), hits));
+        Assert.Equal(1, hits[0]);
+    }
+
+    [Fact]
+    public void Create_SpanOfStringsOverload()
+    {
+        string[] patterns = { "foo", "bar*", "*baz" };
+        WildcardSet set = WildcardSet.Create(patterns.AsSpan());
+        Assert.Equal(3, set.Count);
+        Assert.True(set.IsMatch("foo"));
+        Assert.True(set.IsMatch("bar123"));
+        Assert.True(set.IsMatch("123baz"));
+        Assert.False(set.IsMatch("qux"));
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. ExactHashIndex: resizing, collisions, duplicates, IgnoreCase
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void ExactIndex_ManyEntriesDuplicatesAndIgnoreCase()
+    {
+        var patterns = new List<string>();
+        for (int i = 0; i < 200; i++)
+            patterns.Add($"Host-{i}.Example.COM");
+        // Add duplicate exact pattern with different casing
+        patterns.Add("host-42.example.com");
+        // Empty literal
+        patterns.Add("");
+
+        WildcardSet ordinal = WildcardSet.Create(patterns, WildcardOptions.None);
+        Assert.True(ordinal.TryMatch("Host-42.Example.COM", out int idOrd));
+        Assert.Equal(42, idOrd);
+        Assert.True(ordinal.TryMatch("host-42.example.com", out int idLower));
+        Assert.Equal(200, idLower);
+        Assert.False(ordinal.IsMatch("HOST-42.EXAMPLE.COM"));
+        Assert.True(ordinal.IsMatch(""));
+
+        WildcardSet ci = WildcardSet.Create(patterns, WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant);
+        Assert.True(ci.IsMatch("HOST-42.EXAMPLE.COM"));
+        Assert.False(ci.IsMatch("HOST-999.EXAMPLE.COM"));
+        Assert.False(ci.IsMatch("HOST-42.EXAMPLE.CO")); // length mismatch
+
+        int[] all = ci.EnumerateMatches("host-42.example.com").OrderBy(x => x).ToArray();
+        Assert.Equal(new[] { 42, 200 }, all);
+
+        // 20 identical exact patterns fill >16 consecutive slots -> exercises multi-group SIMD probe wrap
+        var crowded = Enumerable.Repeat("same-key", 20).Append("other-key").ToArray();
+        WildcardSet crowdedSet = WildcardSet.Create(crowded);
+        Assert.True(crowdedSet.IsMatch("same-key"));
+        Assert.True(crowdedSet.IsMatch("other-key"));
+        for (int i = 0; i < 40; i++)
+            Assert.False(crowdedSet.IsMatch($"missing-key-{i}"));
+        Assert.Equal(20, crowdedSet.EnumerateMatches("same-key").Count());
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. RadixIndex: ALL 5 ART node kinds (Node0, Node4, Node16, Node48, Node256)
+    //    + splits, extended prefix > 255, duplicates, nested wildcards, PrefixAndSuffix
+    // -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(false)] // Forward (prefix*)
+    [InlineData(true)]  // Reverse (*suffix)
+    public void RadixIndex_AllNodeKindsAndSplits(bool reverse)
+    {
+        var builder = new WildcardSetBuilder();
+
+        // Build a radix tree that exercises:
+        // - Node256 at root: 60 distinct first bytes (bytes 48..107)
+        // - Node48 under '0': 25 distinct second bytes
+        // - Node16 under '1': 10 distinct second bytes
+        // - Node4 under '2': 3 distinct second bytes
+        // - Node0 (leaves) everywhere
+        // - Prefix split: "3abcdef" + "3abcxyz" + "3abc"
+        // - Extended prefix > 255 bytes: "4" + 300 'x's
+        // - Duplicate wildcard terminal on same node: "5dup" twice
+        var expected = new List<string>();
+        void AddPat(string literal)
+        {
+            expected.Add(literal);
+            builder.Add(reverse ? "*" + literal : literal + "*");
+        }
+
+        // 60 distinct outer chars -> Node256 at root
+        for (int b = 48; b < 108; b++)
+        {
+            char c = (char)b;
+            if (c == '*' || c == '?') continue;
+            AddPat(c + "_root");
+        }
+
+        // 25 distinct children under '0' -> Node48
+        for (int b = 65; b < 90; b++)
+            AddPat(reverse ? ((char)b).ToString() + "0" : "0" + (char)b);
+
+        // 10 distinct children under '1' -> Node16
+        for (int b = 65; b < 75; b++)
+            AddPat(reverse ? ((char)b).ToString() + "1" : "1" + (char)b);
+
+        // 3 distinct children under '2' -> Node4
+        foreach (char c in new[] { 'A', 'B', 'C' })
+            AddPat(reverse ? c + "2" : "2" + c);
+
+        // Prefix splits: deep leaf, shorter key ending exactly at split point, and branch split
+        AddPat(reverse ? "fedcba3" : "3abcdef");
+        AddPat(reverse ? "cba3" : "3abc");
+        AddPat(reverse ? "zyxcba3" : "3abcxyz");
+
+        // Extended prefix (> 255 bytes)
+        string longLit = new string('q', 300);
+        AddPat(reverse ? longLit + "4" : "4" + longLit);
+
+        // Duplicate wildcard terminals on same node
+        AddPat(reverse ? "pud5" : "5dup");
+        AddPat(reverse ? "pud5" : "5dup");
+
+        WildcardSet set = builder.Compile();
+
+        // Verify every pattern matches with extra wildcard payload
+        foreach (string lit in expected)
+        {
+            string input = reverse ? "EXTRA_" + lit : lit + "_EXTRA";
+            Assert.True(set.IsMatch(input), $"Expected match for '{input}'");
+        }
+
+        // Verify misses across all node kinds (Node4, Node16, Node48, Node256, prefix mismatch, short input)
+        Assert.False(set.IsMatch(reverse ? "Z2" : "2Z")); // Node4 miss
+        Assert.False(set.IsMatch(reverse ? "Z1" : "1Z")); // Node16 miss
+        Assert.False(set.IsMatch(reverse ? "~0" : "0~")); // Node48 miss
+        Assert.False(set.IsMatch(reverse ? "~" : "~"));   // Node256 miss
+        Assert.False(set.IsMatch(reverse ? "xba3" : "3abx")); // prefix mismatch
+        Assert.False(set.IsMatch(reverse ? "a3" : "3a")); // shorter than prefix
+        Assert.False(set.IsMatch(reverse ? new string('q', 50) + "4" : "4" + new string('q', 50))); // shorter than extended prefix
+        Assert.False(set.IsMatch(reverse ? "z" + new string('q', 299) + "4" : "4" + new string('q', 299) + "z")); // extended prefix mismatch
+
+        // Verify MatchAll finds nested + duplicate matches
+        string nestedInput = reverse ? "fedcba3" : "3abcdef";
+        int[] nestedHits = set.EnumerateMatches(nestedInput).ToArray();
+        Assert.Equal(2, nestedHits.Length); // matches both "3abc*" and "3abcdef*"
+
+        string dupInput = reverse ? "xx_pud5" : "5dup_xx";
+        int[] dupHits = set.EnumerateMatches(dupInput).ToArray();
+        Assert.Equal(2, dupHits.Length);
+        Assert.True(set.TryMatch(dupInput, out _));
+
+        // MatchAll on extended prefix (>255 bytes)
+        string extInput = reverse ? "z" + longLit + "4" : "4" + longLit + "z";
+        Assert.Single(set.EnumerateMatches(extInput));
+    }
+
+    [Fact]
+    public void RadixIndex_PrefixAndSuffixRoutedToRarerSideAndVerified()
+    {
+        // Make ".com" very common so "https://rare-*.com" routes to Forward radix,
+        // and make "https://" very common so "https://*.unique-tld" routes to Reverse radix!
+        var builder = new WildcardSetBuilder();
+        for (int i = 0; i < 30; i++)
+        {
+            builder.Add($"*.common{i}.com");
+            builder.Add($"https://common{i}/*");
+        }
+        int fwdId = builder.Add("rare-prefix-*.com");
+        int revId = builder.Add("https://*.rare-suffix");
+        // Two PrefixAndSuffix sharing the exact same prefix key -> multi-entry VerifyList
+        int fwdId2 = builder.Add("rare-prefix-*.org");
+        // Single-byte prefix/suffix to exercise unigram selectivity scoring
+        int shortId = builder.Add("x*y");
+
+        WildcardSet set = builder.Compile();
+
+        Assert.True(set.TryMatch("rare-prefix-123.com", out int m1));
+        Assert.Equal(fwdId, m1);
+        Assert.True(set.TryMatch("rare-prefix-123.org", out int m2));
+        Assert.Equal(fwdId2, m2);
+        Assert.False(set.IsMatch("rare-prefix-123.net")); // opposite end mismatch
+        Assert.False(set.IsMatch("rare-prefix-.co")); // too short for prefix + suffix
+
+        Assert.True(set.TryMatch("https://sub.rare-suffix", out int m3));
+        Assert.Equal(revId, m3);
+        Assert.False(set.IsMatch("http://sub.rare-suffix")); // opposite end mismatch
+
+        Assert.True(set.TryMatch("x_middle_y", out int m4));
+        Assert.Equal(shortId, m4);
+        Assert.False(set.IsMatch("x_middle_\n_y")); // '\n' rejected in default mode
+
+        // Verify MatchAll also runs VerifyList
+        int[] all = set.EnumerateMatches("rare-prefix-123.com").ToArray();
+        Assert.Contains(fwdId, all);
+    }
+
+    [Fact]
+    public void RadixIndex_PrefixAndSuffixIgnoreCaseAndSingleline()
+    {
+        WildcardSet set = WildcardSet.Create(
+            new[] { "PRE*SUF", "*.END", "START*" },
+            WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant | WildcardOptions.Singleline);
+
+        Assert.True(set.IsMatch("pre\nmiddle\nsuf"));
+        Assert.True(set.IsMatch("line1\nline2.end"));
+        Assert.True(set.IsMatch("start\nline2"));
+        Assert.False(set.IsMatch("pre\nmiddle\nwrong"));
+
+        int[] hits = set.EnumerateMatches("start\n.end").ToArray();
+        Assert.Equal(2, hits.Length);
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. GeneralPatternIndex: unanchored, bigram, unigram, Unicode fallback
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void GeneralIndex_BigramUnigramUnanchoredAndDeduplication()
+    {
+        var builder = new WildcardSetBuilder();
+        int idUnanchored = builder.Add("???");           // unanchored (no literal bytes)
+        int idBigram = builder.Add("*track*pixel*");     // 2-byte rarest anchor
+        int idUnigram = builder.Add("?z?q?");            // 1-byte rarest anchor
+        int idStarLitStar = builder.Add("*needle*");     // 2-byte anchor
+
+        WildcardSet set = builder.Compile();
+
+        // Unanchored hit & miss
+        Assert.True(set.TryMatch("abc", out int m0));
+        Assert.Equal(idUnanchored, m0);
+        Assert.False(set.IsMatch("ab"));
+
+        // Repeated bigrams in input ("needle_needle") must NOT report duplicate PatternId in MatchAll
+        int[] needleHits = set.EnumerateMatches("xx_needle_needle_yy").ToArray();
+        Assert.Equal(new[] { idStarLitStar }, needleHits);
+
+        // Bigram match
+        Assert.True(set.TryMatch("a_track_b_pixel_c", out int m1));
+        Assert.Equal(idBigram, m1);
+        Assert.False(set.IsMatch("a_track_only"));
+
+        // Repeated unigrams ("z") must NOT report duplicate PatternId in MatchAll
+        int[] uniHits = set.EnumerateMatches("azbqz").ToArray();
+        Assert.Equal(new[] { idUnigram }, uniHits);
+        Assert.True(set.TryMatch("azbqz", out int m2));
+        Assert.Equal(idUnigram, m2);
+        Assert.False(set.IsMatch("zzzzzz")); // wrong length/pattern despite having 'z'
+    }
+
+    [Fact]
+    public void GeneralIndex_UnicodeIgnoreCaseAndTurkicCultureFallback()
+    {
+        // Non-ASCII pattern under IgnoreCase routes to Unicode fallback
+        WildcardSet unicodeSet = WildcardSet.Create(
+            new[] { "*café*", "ÆØÅ*" },
+            WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant);
+
+        Assert.True(unicodeSet.IsMatch("my CAFÉ shop"));
+        Assert.True(unicodeSet.IsMatch("æøå123"));
+        Assert.False(unicodeSet.IsMatch("coffee"));
+        Assert.Single(unicodeSet.EnumerateMatches("my CAFÉ shop"));
+
+        // Turkic culture (tr-TR) under IgnoreCase (without CultureInvariant) routes to fallback
+        CultureInfo original = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = new CultureInfo("tr-TR");
+            WildcardSet trSet = WildcardSet.Create(new[] { "I*", "*i" }, WildcardOptions.IgnoreCase);
+            Assert.True(trSet.IsMatch("\u0131bc")); // dotless ı matches I in tr-TR
+            Assert.False(trSet.IsMatch("ibc"));     // ASCII i does NOT match I in tr-TR
+            Assert.True(trSet.IsMatch("abc\u0130")); // dotted İ matches i in tr-TR
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = original;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Trailing '\n', literal '\n' patterns, Singleline, and >64 MatchAll resize
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void NewlineSemantics_DefaultVsSinglelineVsLiteralLf()
+    {
+        // Default mode without LF in patterns: trailing '\n' stripped once
+        WildcardSet defSet = WildcardSet.Create(new[] { "hello", "*.com", "pre*" });
+        Assert.True(defSet.IsMatch("hello\n"));
+        Assert.True(defSet.IsMatch("a.com\n"));
+        Assert.False(defSet.IsMatch("a\nb.com"));
+        Assert.False(defSet.IsMatch("pre\nb"));
+        Assert.Single(defSet.EnumerateMatches("hello\n"));
+
+        // Pattern containing literal '\n' -> dual-window check + dedup in MatchAll
+        WildcardSet lfPatSet = WildcardSet.Create(new[] { "a\nb", "a\nb\n", "a\n*" });
+        Assert.True(lfPatSet.IsMatch("a\nb"));
+        Assert.True(lfPatSet.IsMatch("a\nb\n"));
+        Assert.False(lfPatSet.IsMatch("a\nc\nd"));
+        int[] lfHits = lfPatSet.EnumerateMatches("a\nb\n").OrderBy(x => x).ToArray();
+        Assert.Equal(new[] { 0, 1, 2 }, lfHits);
+
+        // Singleline mode with trailing '\n': "*" matches both full and stripped, must NOT duplicate!
+        WildcardSet slSet = WildcardSet.Create(new[] { "*", "abc", "a*c" }, WildcardOptions.Singleline);
+        Assert.True(slSet.IsMatch("abc\n"));
+        int[] slHits = slSet.EnumerateMatches("abc\n").OrderBy(x => x).ToArray();
+        Assert.Equal(new[] { 0, 1, 2 }, slHits);
+    }
+
+    [Fact]
+    public void MatchAll_ExceedsInitialBufferAndCollectWindowResize()
+    {
+        // > 260 matching patterns to exercise EnumerateMatches (>64) and CollectWindow (>256) growth.
+        var patterns = new List<string>();
+        for (int i = 0; i < 270; i++)
+            patterns.Add("same");
+
+        WildcardSet set = WildcardSet.Create(patterns, WildcardOptions.Singleline);
+        int[] all = set.EnumerateMatches("same\n").ToArray();
+        Assert.Equal(270, all.Length);
+
+        // Also test MatchAll with small destination buffer returning total count > destination.Length
+        Span<int> small = stackalloc int[5];
+        int total = set.MatchAll("same\n".AsSpan(), small);
+        Assert.Equal(270, total);
+
+        // > 260 matching general patterns in Singleline mode with trailing '\n' (exercises CollectGeneral growth)
+        var generalPatterns = new List<string>();
+        for (int i = 0; i < 270; i++)
+            generalPatterns.Add("*ab*");
+        WildcardSet generalSet = WildcardSet.Create(generalPatterns, WildcardOptions.Singleline);
+        Assert.Equal(270, generalSet.EnumerateMatches("xxab\n").Count());
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. WildcardSet<TValue> tests (all overloads)
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void WildcardSetGeneric_AllOverloadsAndLargeDestination()
+    {
+        var entries = new List<KeyValuePair<string, string>>();
+        for (int i = 0; i < 70; i++)
+            entries.Add(new KeyValuePair<string, string>("*.evil.com", $"rule-{i}"));
+        entries.Add(new KeyValuePair<string, string>("exact.io", "exact-rule"));
+
+        WildcardSet<string> set = WildcardSet.Create(entries, WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant);
+        Assert.Equal(71, set.Count);
+        Assert.Equal(WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant, set.Options);
+
+        Assert.True(set.IsMatch("EXACT.IO"));
+        Assert.True(set.IsMatch("EXACT.IO".AsSpan()));
+        Assert.True(set.IsMatch("EXACT.IO"u8));
+        Assert.False(set.IsMatch("nope.io"));
+
+        Assert.True(set.TryMatch("exact.io", out string? v1));
+        Assert.Equal("exact-rule", v1);
+        Assert.True(set.TryMatch("exact.io".AsSpan(), out string? v2));
+        Assert.Equal("exact-rule", v2);
+        Assert.True(set.TryMatch("exact.io"u8, out string? v3));
+        Assert.Equal("exact-rule", v3);
+
+        Assert.False(set.TryMatch("miss", out string? m1));
+        Assert.Null(m1);
+        Assert.False(set.TryMatch("miss".AsSpan(), out string? m2));
+        Assert.Null(m2);
+        Assert.False(set.TryMatch("miss"u8, out string? m3));
+        Assert.Null(m3);
+
+        // Empty destination returns count without copying
+        Assert.Equal(70, set.MatchAll("sub.evil.com".AsSpan(), Span<string>.Empty));
+        Assert.Equal(70, set.MatchAll("sub.evil.com"u8, Span<string>.Empty));
+
+        // Small destination (<= 64, stackalloc)
+        string[] smallDest = new string[4];
+        Assert.Equal(70, set.MatchAll("sub.evil.com".AsSpan(), smallDest));
+        Assert.All(smallDest, s => Assert.StartsWith("rule-", s, StringComparison.Ordinal));
+
+        // Large destination (> 64, ArrayPool) for both char and byte overloads
+        string[] bigDestChars = new string[80];
+        Assert.Equal(70, set.MatchAll("sub.evil.com".AsSpan(), bigDestChars));
+        Assert.Equal(70, bigDestChars.Count(s => s != null));
+
+        string[] bigDestBytes = new string[80];
+        Assert.Equal(70, set.MatchAll("sub.evil.com"u8, bigDestBytes));
+        Assert.Equal(70, bigDestBytes.Count(s => s != null));
+
+        // Builder<TValue> direct span overloads
+        var b = new WildcardSetBuilder<int>();
+        Assert.Equal(0, b.Count);
+        Assert.Equal(WildcardOptions.None, b.Options);
+        Assert.Equal(0, b.Add("a*".AsSpan(), 10));
+        Assert.Equal(1, b.Add("*b"u8, 20));
+        WildcardSet<int> built = b.Compile();
+        Assert.True(built.TryMatch("ax", out int iv1));
+        Assert.Equal(10, iv1);
+        Assert.True(built.TryMatch("xb"u8, out int iv2));
+        Assert.Equal(20, iv2);
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Differential Fuzz Test against WildcardMatch (100% behavioral parity)
+    // -------------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(WildcardOptions.None)]
+    [InlineData(WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant)]
+    [InlineData(WildcardOptions.Singleline)]
+    [InlineData(WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant | WildcardOptions.Singleline)]
+    public void DifferentialFuzz_MatchesWildcardMatchExactly(WildcardOptions options)
+    {
+        var rng = new Random(12345 + (int)options);
+        char[] alphabet = { 'a', 'b', 'c', 'A', 'B', '.', '-', '\n', '*', '?' };
+        char[] inputAlphabet = { 'a', 'b', 'c', 'A', 'B', '.', '-', '\n' };
+
+        for (int trial = 0; trial < 40; trial++)
+        {
+            int patternCount = rng.Next(1, 35);
+            var patterns = new string[patternCount];
+            var matchers = new WildcardMatch[patternCount];
+            for (int i = 0; i < patternCount; i++)
+            {
+                int len = rng.Next(0, 10);
+                var chars = new char[len];
+                for (int j = 0; j < len; j++)
+                    chars[j] = alphabet[rng.Next(alphabet.Length)];
+                patterns[i] = new string(chars);
+                matchers[i] = new WildcardMatch(patterns[i], options);
+            }
+
+            WildcardSet set = WildcardSet.Create(patterns, options);
+
+            for (int t = 0; t < 40; t++)
+            {
+                int len = rng.Next(0, 12);
+                var chars = new char[len];
+                for (int j = 0; j < len; j++)
+                    chars[j] = inputAlphabet[rng.Next(inputAlphabet.Length)];
+                string input = new string(chars);
+
+                var expectedIds = new List<int>();
+                for (int i = 0; i < patternCount; i++)
+                {
+                    if (matchers[i].IsMatch(input))
+                        expectedIds.Add(i);
+                }
+
+                bool expectedAny = expectedIds.Count > 0;
+                Assert.Equal(expectedAny, set.IsMatch(input));
+                Assert.Equal(expectedAny, set.IsMatch(Utf8(input)));
+
+                bool gotTry = set.TryMatch(input, out int matchedId);
+                Assert.Equal(expectedAny, gotTry);
+                if (expectedAny)
+                    Assert.Contains(matchedId, expectedIds);
+                else
+                    Assert.Equal(-1, matchedId);
+
+                int[] actualIds = set.EnumerateMatches(input).OrderBy(x => x).ToArray();
+                Assert.Equal(expectedIds.ToArray(), actualIds);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Realistic DNS Blacklist Scale Test (50,000 rules streamed as UTF-8)
+    // -------------------------------------------------------------------------
+
+    [Fact]
+    public void ScaleTest_50kDnsBlacklistStreamedAsUtf8()
+    {
+        var sb = new StringBuilder(50_000 * 26);
+        for (int i = 0; i < 25_000; i++)
+            sb.Append("*.ads-").Append(i).Append(".tracker.com\n");
+        for (int i = 0; i < 25_000; i++)
+            sb.Append("exact-").Append(i).Append(".malware.net\n");
+
+        byte[] utf8File = Utf8(sb.ToString());
+        var builder = new WildcardSetBuilder(WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant);
+
+        // Stream in 4 KiB chunks (zero List<string>)
+        byte[] carry = Array.Empty<byte>();
+        int offset = 0;
+        while (offset < utf8File.Length)
+        {
+            int take = Math.Min(4096, utf8File.Length - offset);
+            byte[] chunk = new byte[carry.Length + take];
+            Buffer.BlockCopy(carry, 0, chunk, 0, carry.Length);
+            Buffer.BlockCopy(utf8File, offset, chunk, carry.Length, take);
+            offset += take;
+
+            builder.AddDelimited(chunk, (byte)'\n', out int consumed);
+            int rem = chunk.Length - consumed;
+            carry = rem > 0 ? chunk.AsSpan(consumed, rem).ToArray() : Array.Empty<byte>();
+        }
+        Assert.Empty(carry);
+        Assert.Equal(50_000, builder.Count);
+
+        WildcardSet set = builder.Compile();
+        Assert.Equal(50_000, set.Count);
+
+        Assert.True(set.IsMatch("cdn.ADS-12345.tracker.com"u8));
+        Assert.True(set.IsMatch("EXACT-24999.MALWARE.NET"u8));
+        Assert.False(set.IsMatch("www.google.com"u8));
+        Assert.False(set.IsMatch("ads-99999.tracker.com"u8));
+    }
+}

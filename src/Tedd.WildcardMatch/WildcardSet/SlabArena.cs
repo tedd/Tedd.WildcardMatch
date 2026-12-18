@@ -1,0 +1,162 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+
+namespace Tedd;
+
+/// <summary>
+/// Immutable, GC-free chunked byte[] arena using 32-bit 4-byte-aligned addresses (up to 16 GiB).
+/// Address 0 is reserved as null.
+/// </summary>
+internal sealed class SlabArena
+{
+    internal const uint NullAddress = 0;
+
+    // Default slab size: 16 MiB (1 << 24 bytes = 1 << 22 aligned 4-byte words).
+    internal const int DefaultSlabByteShift = 24;
+
+    private readonly byte[][] _slabs;
+    private readonly int _wordShift;
+    private readonly uint _wordMask;
+
+    internal SlabArena(byte[][] slabs, int slabByteShift)
+    {
+        _slabs = slabs;
+        _wordShift = slabByteShift - 2;
+        _wordMask = (1u << _wordShift) - 1u;
+    }
+
+    internal int SlabCount => _slabs.Length;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ReadOnlySpan<byte> GetSpan(uint address, int length)
+    {
+        int slabIndex = (int)(address >> _wordShift);
+        int byteOffset = (int)((address & _wordMask) << 2);
+        return new ReadOnlySpan<byte>(_slabs[slabIndex], byteOffset, length);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ReadOnlySpan<byte> GetTailSpan(uint address)
+    {
+        int slabIndex = (int)(address >> _wordShift);
+        int byteOffset = (int)((address & _wordMask) << 2);
+        byte[] slab = _slabs[slabIndex];
+        return new ReadOnlySpan<byte>(slab, byteOffset, slab.Length - byteOffset);
+    }
+}
+
+/// <summary>
+/// Append-only builder that packs variable-width records into 4-byte-aligned power-of-2 slabs
+/// and trims the final slab on Build().
+/// </summary>
+internal sealed class SlabArenaWriter
+{
+    private readonly List<byte[]> _slabs = new List<byte[]>();
+    private readonly int _slabByteShift;
+    private readonly int _slabSize;
+    private readonly int _wordShift;
+    private byte[] _current;
+    private int _offset;
+
+    internal SlabArenaWriter(int slabByteShift = SlabArena.DefaultSlabByteShift, int initialCapacity = 4096)
+    {
+        _slabByteShift = slabByteShift;
+        _slabSize = 1 << slabByteShift;
+        _wordShift = slabByteShift - 2;
+
+        int firstSize = initialCapacity < 64 ? 64 : initialCapacity;
+        if (firstSize > _slabSize) firstSize = _slabSize;
+        _current = new byte[firstSize];
+        _slabs.Add(_current);
+        // Reserve address 0 as NullAddress (first 4 bytes of slab 0).
+        _offset = 4;
+    }
+
+    internal uint Allocate(int byteCount, out Span<byte> span)
+    {
+        int aligned = (byteCount + 3) & ~3;
+        if (aligned == 0) aligned = 4;
+
+        if (_offset + aligned > _current.Length)
+        {
+            if (_slabs.Count == 1 && _current.Length < _slabSize)
+            {
+                // Grow single first slab geometrically up to _slabSize so small sets stay in 1 slab.
+                int nextSize = _current.Length;
+                while (nextSize < _offset + aligned && nextSize < _slabSize)
+                    nextSize = Math.Min(nextSize * 2, _slabSize);
+
+                if (nextSize >= _offset + aligned)
+                {
+                    var grown = new byte[nextSize];
+                    Buffer.BlockCopy(_current, 0, grown, 0, _offset);
+                    _current = grown;
+                    _slabs[0] = grown;
+                }
+                else
+                {
+                    var full = new byte[_slabSize];
+                    Buffer.BlockCopy(_current, 0, full, 0, _offset);
+                    _slabs[0] = full;
+                    StartNewSlab(aligned);
+                }
+            }
+            else
+            {
+                StartNewSlab(aligned);
+            }
+        }
+
+        int slabIndex = _slabs.Count - 1;
+        int byteOffset = _offset;
+        _offset += aligned;
+        span = new Span<byte>(_current, byteOffset, byteCount);
+        return ((uint)slabIndex << _wordShift) | ((uint)byteOffset >> 2);
+    }
+
+    internal uint WriteBytes(ReadOnlySpan<byte> data)
+    {
+        uint addr = Allocate(data.Length, out Span<byte> dest);
+        data.CopyTo(dest);
+        return addr;
+    }
+
+    private void StartNewSlab(int requiredBytes)
+    {
+        if (requiredBytes > _slabSize)
+            throw new ArgumentOutOfRangeException(nameof(requiredBytes), "Single record exceeds maximum slab size.");
+        _current = new byte[_slabSize];
+        _slabs.Add(_current);
+        _offset = 0;
+    }
+
+    internal SlabArena Build()
+    {
+        int lastIdx = _slabs.Count - 1;
+        if (_offset < _current.Length)
+        {
+            var trimmed = new byte[_offset];
+            Buffer.BlockCopy(_current, 0, trimmed, 0, _offset);
+            _slabs[lastIdx] = trimmed;
+            _current = trimmed;
+        }
+        return new SlabArena(_slabs.ToArray(), _slabByteShift);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ReadOnlySpan<byte> GetStagingSpan(uint address, int length)
+    {
+        int slabIndex = (int)(address >> _wordShift);
+        int byteOffset = (int)((address & ((1u << _wordShift) - 1u)) << 2);
+        return new ReadOnlySpan<byte>(_slabs[slabIndex], byteOffset, length);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal Span<byte> GetWritableSpan(uint address, int length)
+    {
+        int slabIndex = (int)(address >> _wordShift);
+        int byteOffset = (int)((address & ((1u << _wordShift) - 1u)) << 2);
+        return new Span<byte>(_slabs[slabIndex], byteOffset, length);
+    }
+}
