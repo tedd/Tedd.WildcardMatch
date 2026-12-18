@@ -59,6 +59,18 @@ internal sealed class SlabArenaWriter
     private byte[] _current;
     private int _offset;
 
+    internal int SlabSize => _slabSize;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static byte[] AllocateSlabBytes(int length)
+    {
+#if NET10_0_OR_GREATER
+        return GC.AllocateUninitializedArray<byte>(length);
+#else
+        return new byte[length];
+#endif
+    }
+
     internal SlabArenaWriter(int slabByteShift = SlabArena.DefaultSlabByteShift, int initialCapacity = 4096)
     {
         _slabByteShift = slabByteShift;
@@ -67,9 +79,10 @@ internal sealed class SlabArenaWriter
 
         int firstSize = initialCapacity < 64 ? 64 : initialCapacity;
         if (firstSize > _slabSize) firstSize = _slabSize;
-        _current = new byte[firstSize];
+        _current = AllocateSlabBytes(firstSize);
         _slabs.Add(_current);
         // Reserve address 0 as NullAddress (first 4 bytes of slab 0).
+        _current[0] = 0; _current[1] = 0; _current[2] = 0; _current[3] = 0;
         _offset = 4;
     }
 
@@ -80,32 +93,7 @@ internal sealed class SlabArenaWriter
 
         if (_offset + aligned > _current.Length)
         {
-            if (_slabs.Count == 1 && _current.Length < _slabSize)
-            {
-                // Grow single first slab geometrically up to _slabSize so small sets stay in 1 slab.
-                int nextSize = _current.Length;
-                while (nextSize < _offset + aligned && nextSize < _slabSize)
-                    nextSize = Math.Min(nextSize * 2, _slabSize);
-
-                if (nextSize >= _offset + aligned)
-                {
-                    var grown = new byte[nextSize];
-                    Buffer.BlockCopy(_current, 0, grown, 0, _offset);
-                    _current = grown;
-                    _slabs[0] = grown;
-                }
-                else
-                {
-                    var full = new byte[_slabSize];
-                    Buffer.BlockCopy(_current, 0, full, 0, _offset);
-                    _slabs[0] = full;
-                    StartNewSlab(aligned);
-                }
-            }
-            else
-            {
-                StartNewSlab(aligned);
-            }
+            EnsureSpace(aligned);
         }
 
         int slabIndex = _slabs.Count - 1;
@@ -113,6 +101,64 @@ internal sealed class SlabArenaWriter
         _offset += aligned;
         span = new Span<byte>(_current, byteOffset, byteCount);
         return ((uint)slabIndex << _wordShift) | ((uint)byteOffset >> 2);
+    }
+
+    /// <summary>
+    /// Reserves a single contiguous 4-byte-aligned block within one slab for lock-free parallel serialization.
+    /// Caller must ensure <paramref name="alignedBytes"/> is a positive multiple of 4 and &lt;= <see cref="SlabSize"/>.
+    /// </summary>
+    internal bool TryReserveContiguous(int alignedBytes, out uint baseAddr, out byte[] slab, out int byteOffset)
+    {
+        if (alignedBytes <= 0 || alignedBytes > _slabSize)
+        {
+            baseAddr = 0;
+            slab = Array.Empty<byte>();
+            byteOffset = 0;
+            return false;
+        }
+
+        if (_offset + alignedBytes > _current.Length)
+        {
+            EnsureSpace(alignedBytes);
+        }
+
+        int slabIndex = _slabs.Count - 1;
+        byteOffset = _offset;
+        _offset += alignedBytes;
+        slab = _current;
+        baseAddr = ((uint)slabIndex << _wordShift) | ((uint)byteOffset >> 2);
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void EnsureSpace(int aligned)
+    {
+        if (_slabs.Count == 1 && _current.Length < _slabSize)
+        {
+            // Grow single first slab geometrically up to _slabSize so small sets stay in 1 slab.
+            int nextSize = _current.Length;
+            while (nextSize < _offset + aligned && nextSize < _slabSize)
+                nextSize = Math.Min(nextSize * 2, _slabSize);
+
+            if (nextSize >= _offset + aligned)
+            {
+                var grown = AllocateSlabBytes(nextSize);
+                Buffer.BlockCopy(_current, 0, grown, 0, _offset);
+                _current = grown;
+                _slabs[0] = grown;
+            }
+            else
+            {
+                var full = AllocateSlabBytes(_slabSize);
+                Buffer.BlockCopy(_current, 0, full, 0, _offset);
+                _slabs[0] = full;
+                StartNewSlab(aligned);
+            }
+        }
+        else
+        {
+            StartNewSlab(aligned);
+        }
     }
 
     internal uint WriteBytes(ReadOnlySpan<byte> data)
@@ -126,7 +172,7 @@ internal sealed class SlabArenaWriter
     {
         if (requiredBytes > _slabSize)
             throw new ArgumentOutOfRangeException(nameof(requiredBytes), "Single record exceeds maximum slab size.");
-        _current = new byte[_slabSize];
+        _current = AllocateSlabBytes(_slabSize);
         _slabs.Add(_current);
         _offset = 0;
     }
@@ -134,9 +180,10 @@ internal sealed class SlabArenaWriter
     internal SlabArena Build()
     {
         int lastIdx = _slabs.Count - 1;
-        if (_offset < _current.Length)
+        // Skip trim-copy when unused tail is <= 25% of slab (saves a full LOH allocation + copy on pre-sized arenas).
+        if (_offset < _current.Length && (_current.Length - _offset) > (_current.Length >> 2))
         {
-            var trimmed = new byte[_offset];
+            var trimmed = AllocateSlabBytes(_offset);
             Buffer.BlockCopy(_current, 0, trimmed, 0, _offset);
             _slabs[lastIdx] = trimmed;
             _current = trimmed;
@@ -170,24 +217,27 @@ internal sealed class SlabArenaWriter
 }
 
 /// <summary>
-/// Zero-overhead view over either a SlabArenaWriter or a contiguous ReadOnlySpan&lt;byte&gt;
-/// so index builders read source slices without intermediate staging copies.
+/// Zero-overhead view over either a SlabArenaWriter or a pinned flat byte buffer
+/// so index builders (including parallel workers) read source slices without intermediate staging copies.
 /// </summary>
-internal readonly ref struct PatternSource
+internal readonly unsafe struct PatternSource
 {
     private readonly SlabArenaWriter? _staging;
-    private readonly ReadOnlySpan<byte> _flat;
+    private readonly byte* _flatPtr;
+    private readonly int _flatLen;
 
     internal PatternSource(SlabArenaWriter staging)
     {
         _staging = staging;
-        _flat = default;
+        _flatPtr = null;
+        _flatLen = 0;
     }
 
-    internal PatternSource(ReadOnlySpan<byte> flat)
+    internal PatternSource(byte* flatPtr, int flatLen)
     {
         _staging = null;
-        _flat = flat;
+        _flatPtr = flatPtr;
+        _flatLen = flatLen;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -196,6 +246,6 @@ internal readonly ref struct PatternSource
         if (length == 0) return ReadOnlySpan<byte>.Empty;
         return _staging != null
             ? _staging.GetStagingSpan(addrOrOffset, byteOffset, length)
-            : _flat.Slice((int)addrOrOffset + byteOffset, length);
+            : new ReadOnlySpan<byte>(_flatPtr + (int)addrOrOffset + byteOffset, length);
     }
 }

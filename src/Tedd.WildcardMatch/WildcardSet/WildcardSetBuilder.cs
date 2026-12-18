@@ -2,7 +2,9 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading.Tasks;
 
 namespace Tedd;
 
@@ -63,6 +65,8 @@ public sealed class WildcardSetBuilder
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal readonly ReadOnlySpan<T> AsSpan() => _array == null ? ReadOnlySpan<T>.Empty : _array.AsSpan(0, Count);
 
+        internal readonly T[]? RawArray => _array;
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal readonly ref T ItemRef(int index) => ref _array![index];
 
@@ -74,6 +78,31 @@ public sealed class WildcardSetBuilder
                 _array = null;
             }
             Count = 0;
+        }
+    }
+
+    private struct ChunkBucket
+    {
+        internal PooledList<(uint SrcAddr, int Length, int PatternId)> Exact;
+        internal PooledList<RadixIndex.BuildItem> Prefix;
+        internal PooledList<RadixIndex.BuildItem> Suffix;
+        internal PooledList<(uint SrcAddr, int PrefixOffset, int PrefixLen, int SuffixOffset, int SuffixLen, int PatternId)> PrefixSuffix;
+        internal PooledList<(uint SrcAddr, int Length, int PatternId, int MinLength)> General;
+        internal List<(int PatternId, WildcardMatch Matcher)>? UnicodeFallback;
+        internal int PatternCount;
+        internal long ExactBytes;
+        internal long PrefixBytes;
+        internal long SuffixBytes;
+        internal long GeneralBytes;
+        internal bool AnyContainsLf;
+
+        internal void Dispose()
+        {
+            Exact.Dispose();
+            Prefix.Dispose();
+            Suffix.Dispose();
+            PrefixSuffix.Dispose();
+            General.Dispose();
         }
     }
 
@@ -205,46 +234,149 @@ public sealed class WildcardSetBuilder
     /// Zero-staging fast path for <see cref="WildcardSet.CreateDelimited"/>: classifies and compiles
     /// directly from the caller's contiguous UTF-8 buffer without copying into staging slabs.
     /// </summary>
-    internal static WildcardSet CompileDelimited(ReadOnlySpan<byte> utf8Patterns, byte delimiter, WildcardOptions options)
+    internal static unsafe WildcardSet CompileDelimited(ReadOnlySpan<byte> utf8Patterns, byte delimiter, WildcardOptions options)
     {
         WildcardEngine.ValidateOptions(options);
         if (utf8Patterns.IsEmpty)
             return WildcardSet.CreateEmpty(options);
 
-        // Estimate pattern count (assume ~16 bytes/pattern minimum to avoid initial resizes)
-        int estCount = Math.Max(64, utf8Patterns.Length >> 4);
-        var slices = new PooledList<StagedPattern>(estCount);
-        try
+        fixed (byte* flatPtr = &MemoryMarshal.GetReference(utf8Patterns))
         {
-            int offset = 0;
-            bool trimCr = delimiter == (byte)'\n';
             int totalLen = utf8Patterns.Length;
-
-            while (offset < totalLen)
+            if (totalLen >= 65536 && Environment.ProcessorCount > 1)
             {
-                int rel = utf8Patterns.Slice(offset).IndexOf(delimiter);
-                if (rel < 0)
-                {
-                    int tailLen = totalLen - offset;
-                    if (trimCr && tailLen > 0 && utf8Patterns[totalLen - 1] == (byte)'\r')
-                        tailLen--;
-                    slices.Add(new StagedPattern((uint)offset, tailLen));
-                    break;
-                }
-
-                int sliceLen = rel;
-                if (trimCr && sliceLen > 0 && utf8Patterns[offset + sliceLen - 1] == (byte)'\r')
-                    sliceLen--;
-
-                slices.Add(new StagedPattern((uint)offset, sliceLen));
-                offset += rel + 1;
+                return CompileDelimitedParallel(flatPtr, totalLen, delimiter, options);
             }
 
-            return CompileFromSource(new PatternSource(utf8Patterns), slices.AsSpan(), options);
+            // Estimate pattern count (assume ~16 bytes/pattern minimum to avoid initial resizes)
+            int estCount = Math.Max(64, totalLen >> 4);
+            var slices = new PooledList<StagedPattern>(estCount);
+            try
+            {
+                int offset = 0;
+                bool trimCr = delimiter == (byte)'\n';
+
+                while (offset < totalLen)
+                {
+                    int rel = utf8Patterns.Slice(offset).IndexOf(delimiter);
+                    if (rel < 0)
+                    {
+                        int tailLen = totalLen - offset;
+                        if (trimCr && tailLen > 0 && utf8Patterns[totalLen - 1] == (byte)'\r')
+                            tailLen--;
+                        slices.Add(new StagedPattern((uint)offset, tailLen));
+                        break;
+                    }
+
+                    int sliceLen = rel;
+                    if (trimCr && sliceLen > 0 && utf8Patterns[offset + sliceLen - 1] == (byte)'\r')
+                        sliceLen--;
+
+                    slices.Add(new StagedPattern((uint)offset, sliceLen));
+                    offset += rel + 1;
+                }
+
+                return CompileFromSource(new PatternSource(flatPtr, totalLen), slices.AsSpan(), options);
+            }
+            finally
+            {
+                slices.Dispose();
+            }
+        }
+    }
+
+    private static unsafe WildcardSet CompileDelimitedParallel(byte* flatPtr, int totalLen, byte delimiter, WildcardOptions options)
+    {
+        int caseBehavior = WildcardEngine.GetCaseBehavior(options);
+        bool singleline = (options & WildcardOptions.Singleline) != 0;
+        bool rareOptions = ((int)options & 0x802) != 0;
+        bool canUseAsciiIgnoreCase = (caseBehavior == 1 || caseBehavior == 2) && !rareOptions;
+        bool canUseFastBuckets = !rareOptions && (caseBehavior == 0 || canUseAsciiIgnoreCase);
+        bool foldAscii = canUseAsciiIgnoreCase;
+        bool trimCr = delimiter == (byte)'\n';
+
+        int maxChunks = Math.Min(Environment.ProcessorCount, 16);
+        var chunkStarts = new int[maxChunks + 1];
+        int actualChunks = 0;
+        chunkStarts[0] = 0;
+        int targetChunkBytes = totalLen / maxChunks;
+
+        for (int c = 1; c < maxChunks; c++)
+        {
+            int pos = Math.Max(chunkStarts[actualChunks], c * targetChunkBytes);
+            if (pos >= totalLen) break;
+            int rel = new ReadOnlySpan<byte>(flatPtr + pos, totalLen - pos).IndexOf(delimiter);
+            if (rel < 0) break;
+            int nextStart = pos + rel + 1;
+            if (nextStart >= totalLen) break;
+            if (nextStart > chunkStarts[actualChunks])
+            {
+                actualChunks++;
+                chunkStarts[actualChunks] = nextStart;
+            }
+        }
+        actualChunks++;
+        chunkStarts[actualChunks] = totalLen;
+
+        var chunks = new ChunkBucket[actualChunks];
+        nint flatAddr = (nint)flatPtr;
+
+        try
+        {
+            // Parallel Pass 1: fused delimiter scan + pattern classification per chunk (zero locks, zero intermediate StagedPattern[]).
+            Parallel.For(0, actualChunks, c =>
+            {
+                byte* pBuf = (byte*)flatAddr;
+                int start = chunkStarts[c];
+                int end = chunkStarts[c + 1];
+                int estPatterns = Math.Max(32, (end - start) >> 5);
+                var bucket = new ChunkBucket
+                {
+                    Exact = new PooledList<(uint, int, int)>(estPatterns),
+                    Prefix = new PooledList<RadixIndex.BuildItem>(estPatterns),
+                    Suffix = new PooledList<RadixIndex.BuildItem>(estPatterns),
+                    PrefixSuffix = new PooledList<(uint, int, int, int, int, int)>(0),
+                    General = new PooledList<(uint, int, int, int)>(0)
+                };
+
+                int offset = start;
+                int localId = 0;
+                while (offset < end)
+                {
+                    ReadOnlySpan<byte> rem = new ReadOnlySpan<byte>(pBuf + offset, end - offset);
+                    int rel = rem.IndexOf(delimiter);
+                    int sliceLen;
+                    int nextOffset;
+                    if (rel < 0)
+                    {
+                        sliceLen = end - offset;
+                        nextOffset = end;
+                    }
+                    else
+                    {
+                        sliceLen = rel;
+                        nextOffset = offset + rel + 1;
+                    }
+
+                    if (trimCr && sliceLen > 0 && pBuf[offset + sliceLen - 1] == (byte)'\r')
+                        sliceLen--;
+
+                    ReadOnlySpan<byte> raw = sliceLen == 0 ? ReadOnlySpan<byte>.Empty : new ReadOnlySpan<byte>(pBuf + offset, sliceLen);
+                    ClassifyPattern(raw, (uint)offset, localId, caseBehavior, canUseFastBuckets, options, ref bucket);
+                    localId++;
+                    offset = nextOffset;
+                }
+
+                bucket.PatternCount = localId;
+                chunks[c] = bucket;
+            });
+
+            return MergeAndBuildParallelChunks(new PatternSource(flatPtr, totalLen), chunks, options, singleline, foldAscii);
         }
         finally
         {
-            slices.Dispose();
+            for (int c = 0; c < actualChunks; c++)
+                chunks[c].Dispose();
         }
     }
 
@@ -252,7 +384,7 @@ public sealed class WildcardSetBuilder
     /// Fast path for <see cref="WildcardSet.Create(ReadOnlySpan{string}, WildcardOptions)"/>:
     /// transcodes all strings once into a single pooled UTF-8 buffer and compiles directly.
     /// </summary>
-    internal static WildcardSet CompileStrings(ReadOnlySpan<string> patterns, WildcardOptions options)
+    internal static unsafe WildcardSet CompileStrings(ReadOnlySpan<string> patterns, WildcardOptions options)
     {
         WildcardEngine.ValidateOptions(options);
         int count = patterns.Length;
@@ -266,6 +398,11 @@ public sealed class WildcardSetBuilder
             string p = patterns[i];
             WildcardSet.ThrowIfNull(p, nameof(patterns));
             totalChars += p.Length;
+        }
+
+        if (count >= 4096 && Environment.ProcessorCount > 1 && totalChars <= (int.MaxValue / 3))
+        {
+            return CompileStringsParallel(patterns, (int)totalChars, options);
         }
 
         // Fast path: most patterns are ASCII (1 byte/char); reserve extra headroom or grow if non-ASCII.
@@ -309,12 +446,458 @@ public sealed class WildcardSetBuilder
                 pos += written;
             }
 
-            return CompileFromSource(new PatternSource(flatBuf.AsSpan(0, pos)), slices.AsSpan(0, count), options);
+            fixed (byte* flatPtr = flatBuf)
+            {
+                return CompileFromSource(new PatternSource(flatPtr, pos), slices.AsSpan(0, count), options);
+            }
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(flatBuf);
             ArrayPool<StagedPattern>.Shared.Return(slices);
+        }
+    }
+
+    private static unsafe WildcardSet CompileStringsParallel(ReadOnlySpan<string> patterns, int totalChars, WildcardOptions options)
+    {
+        int count = patterns.Length;
+        int caseBehavior = WildcardEngine.GetCaseBehavior(options);
+        bool singleline = (options & WildcardOptions.Singleline) != 0;
+        bool rareOptions = ((int)options & 0x802) != 0;
+        bool canUseAsciiIgnoreCase = (caseBehavior == 1 || caseBehavior == 2) && !rareOptions;
+        bool canUseFastBuckets = !rareOptions && (caseBehavior == 0 || canUseAsciiIgnoreCase);
+        bool foldAscii = canUseAsciiIgnoreCase;
+
+        int numChunks = Math.Min(Environment.ProcessorCount, 16);
+        int chunkSize = (count + numChunks - 1) / numChunks;
+        int actualChunks = (count + chunkSize - 1) / chunkSize;
+
+        // Pre-allocate worst-case 3 bytes/char only if needed? Better: allocate totalChars * 3 / 2?
+        // Actually each chunk gets a disjoint slice of flatBuf sized by its own exact char count * 3 (or 1x with fallback).
+        // Compute exact char totals per chunk in < 0.05 ms so every chunk writes to its own disjoint region of flatBuf!
+        var chunkCharOffsets = new int[actualChunks + 1];
+        int runningChars = 0;
+        for (int c = 0; c < actualChunks; c++)
+        {
+            chunkCharOffsets[c] = runningChars;
+            int s = c * chunkSize;
+            int e = Math.Min(count, s + chunkSize);
+            int sum = 0;
+            for (int i = s; i < e; i++) sum += patterns[i].Length;
+            runningChars += sum * 3;
+        }
+        chunkCharOffsets[actualChunks] = runningChars;
+
+        byte[] flatBuf = ArrayPool<byte>.Shared.Rent(Math.Max(256, runningChars));
+        string[] patCopy = ArrayPool<string>.Shared.Rent(count);
+        patterns.CopyTo(patCopy);
+        var chunks = new ChunkBucket[actualChunks];
+
+        try
+        {
+            fixed (byte* flatPtr = flatBuf)
+            {
+                nint flatAddr = (nint)flatPtr;
+                Parallel.For(0, actualChunks, c =>
+                {
+                    int s = c * chunkSize;
+                    int e = Math.Min(count, s + chunkSize);
+                    int n = e - s;
+                    int est = Math.Max(32, n >> 2);
+                    var bucket = new ChunkBucket
+                    {
+                        Exact = new PooledList<(uint, int, int)>(est),
+                        Prefix = new PooledList<RadixIndex.BuildItem>(est),
+                        Suffix = new PooledList<RadixIndex.BuildItem>(est),
+                        PrefixSuffix = new PooledList<(uint, int, int, int, int, int)>(0),
+                        General = new PooledList<(uint, int, int, int)>(0)
+                    };
+
+                    int pos = chunkCharOffsets[c];
+                    byte* pBuf = (byte*)flatAddr;
+                    for (int i = 0; i < n; i++)
+                    {
+                        string p = patCopy[s + i];
+                        int charLen = p.Length;
+                        int written = 0;
+                        if (charLen > 0)
+                        {
+#if NET10_0_OR_GREATER
+                            if (System.Text.Ascii.FromUtf16(p.AsSpan(), new Span<byte>(pBuf + pos, charLen), out written) != OperationStatus.Done)
+                                written = Encoding.UTF8.GetBytes(p.AsSpan(), new Span<byte>(pBuf + pos, charLen * 3));
+#else
+                            written = Encoding.UTF8.GetBytes(p.AsSpan(), new Span<byte>(pBuf + pos, charLen * 3));
+#endif
+                        }
+                        ReadOnlySpan<byte> raw = written == 0 ? ReadOnlySpan<byte>.Empty : new ReadOnlySpan<byte>(pBuf + pos, written);
+                        ClassifyPattern(raw, (uint)pos, i, caseBehavior, canUseFastBuckets, options, ref bucket);
+                        pos += written;
+                    }
+
+                    bucket.PatternCount = n;
+                    chunks[c] = bucket;
+                });
+
+                return MergeAndBuildParallelChunks(new PatternSource(flatPtr, runningChars), chunks, options, singleline, foldAscii);
+            }
+        }
+        finally
+        {
+            for (int c = 0; c < actualChunks; c++)
+                chunks[c].Dispose();
+            ArrayPool<byte>.Shared.Return(flatBuf);
+            ArrayPool<string>.Shared.Return(patCopy, clearArray: true);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ClassifyPattern(
+        ReadOnlySpan<byte> raw,
+        uint srcAddr,
+        int localId,
+        int caseBehavior,
+        bool canUseFastBuckets,
+        WildcardOptions options,
+        ref ChunkBucket bucket)
+    {
+        if (!canUseFastBuckets || (caseBehavior != 0 && !IsAsciiFast(raw)))
+        {
+            if (raw.IndexOf((byte)'\n') >= 0) bucket.AnyContainsLf = true;
+            bucket.UnicodeFallback ??= new List<(int, WildcardMatch)>();
+            string decoded = raw.IsEmpty ? string.Empty : Encoding.UTF8.GetString(raw);
+            bucket.UnicodeFallback.Add((localId, new WildcardMatch(decoded, options)));
+            return;
+        }
+
+#if NET10_0_OR_GREATER
+        int firstSpecial = raw.IndexOfAny(s_specialBytes);
+        if (firstSpecial < 0)
+        {
+            bucket.Exact.Add((srcAddr, raw.Length, localId));
+            bucket.ExactBytes += raw.Length;
+            return;
+        }
+
+        int firstWild;
+        if (raw[firstSpecial] == (byte)'\n')
+        {
+            bucket.AnyContainsLf = true;
+            firstWild = raw.Slice(firstSpecial + 1).IndexOfAny((byte)'*', (byte)'?');
+            if (firstWild < 0)
+            {
+                bucket.Exact.Add((srcAddr, raw.Length, localId));
+                bucket.ExactBytes += raw.Length;
+                return;
+            }
+            firstWild += firstSpecial + 1;
+        }
+        else
+        {
+            firstWild = firstSpecial;
+            if (!bucket.AnyContainsLf && raw.Slice(firstSpecial + 1).IndexOf((byte)'\n') >= 0)
+                bucket.AnyContainsLf = true;
+        }
+#else
+        if (!bucket.AnyContainsLf && raw.IndexOf((byte)'\n') >= 0) bucket.AnyContainsLf = true;
+        int firstWild = raw.IndexOfAny((byte)'*', (byte)'?');
+        if (firstWild < 0)
+        {
+            bucket.Exact.Add((srcAddr, raw.Length, localId));
+            bucket.ExactBytes += raw.Length;
+            return;
+        }
+#endif
+
+        bool hasQuestion = raw[firstWild] == (byte)'?' || raw.Slice(firstWild + 1).IndexOf((byte)'?') >= 0;
+        if (!hasQuestion)
+        {
+            int firstNonStar = firstWild == 0 ? 1 : 0;
+            if (firstWild == 0)
+            {
+                while (firstNonStar < raw.Length && raw[firstNonStar] == (byte)'*') firstNonStar++;
+            }
+            if (firstNonStar == raw.Length)
+            {
+                bucket.General.Add((srcAddr, raw.Length, localId, 0));
+                bucket.GeneralBytes += raw.Length;
+                return;
+            }
+
+            int lastNonStar = raw.Length - 1;
+            while (lastNonStar >= 0 && raw[lastNonStar] == (byte)'*') lastNonStar--;
+
+            int coreLen = lastNonStar - firstNonStar + 1;
+            ReadOnlySpan<byte> core = raw.Slice(firstNonStar, coreLen);
+            int interiorStar = firstWild > firstNonStar && firstWild <= lastNonStar
+                ? firstWild - firstNonStar
+                : core.IndexOf((byte)'*');
+
+            if (interiorStar < 0)
+            {
+                bool leadingStar = firstNonStar > 0;
+                bool trailingStar = lastNonStar < raw.Length - 1;
+                if (leadingStar && !trailingStar)
+                {
+                    bucket.Suffix.Add(new RadixIndex.BuildItem(srcAddr, firstNonStar, coreLen, localId));
+                    bucket.SuffixBytes += coreLen;
+                    return;
+                }
+                if (!leadingStar && trailingStar)
+                {
+                    bucket.Prefix.Add(new RadixIndex.BuildItem(srcAddr, firstNonStar, coreLen, localId));
+                    bucket.PrefixBytes += coreLen;
+                    return;
+                }
+            }
+            else if (firstNonStar == 0 && lastNonStar == raw.Length - 1)
+            {
+                int starEnd = interiorStar + 1;
+                while (starEnd < coreLen && core[starEnd] == (byte)'*') starEnd++;
+                ReadOnlySpan<byte> suffixPart = core.Slice(starEnd);
+                if (suffixPart.IndexOf((byte)'*') < 0)
+                {
+                    bucket.PrefixSuffix.Add((srcAddr, 0, interiorStar, starEnd, suffixPart.Length, localId));
+                    bucket.PrefixBytes += interiorStar;
+                    bucket.SuffixBytes += suffixPart.Length;
+                    return;
+                }
+            }
+        }
+
+        int minLen = ComputeMinByteLength(raw);
+        bucket.General.Add((srcAddr, raw.Length, localId, minLen));
+        bucket.GeneralBytes += raw.Length;
+    }
+
+    private static WildcardSet MergeAndBuildParallelChunks(
+        PatternSource source,
+        ChunkBucket[] chunks,
+        WildcardOptions options,
+        bool singleline,
+        bool foldAscii)
+    {
+        int numChunks = chunks.Length;
+        var baseIds = new int[numChunks];
+        var exactOffs = new int[numChunks];
+        var prefixOffs = new int[numChunks];
+        var suffixOffs = new int[numChunks];
+        var psOffs = new int[numChunks];
+        var genOffs = new int[numChunks];
+
+        int totalCount = 0;
+        int totalExact = 0, totalPrefix = 0, totalSuffix = 0, totalPs = 0, totalGen = 0;
+        long exactBytes = 0, prefixBytes = 0, suffixBytes = 0, generalBytes = 0;
+        bool anyContainsLf = false;
+        List<(int PatternId, WildcardMatch Matcher)>? unicodeFallback = null;
+
+        for (int c = 0; c < numChunks; c++)
+        {
+            ref readonly ChunkBucket b = ref chunks[c];
+            baseIds[c] = totalCount;
+            exactOffs[c] = totalExact;
+            prefixOffs[c] = totalPrefix;
+            suffixOffs[c] = totalSuffix;
+            psOffs[c] = totalPs;
+            genOffs[c] = totalGen;
+
+            totalCount += b.PatternCount;
+            totalExact += b.Exact.Count;
+            totalPrefix += b.Prefix.Count;
+            totalSuffix += b.Suffix.Count;
+            totalPs += b.PrefixSuffix.Count;
+            totalGen += b.General.Count;
+
+            exactBytes += b.ExactBytes;
+            prefixBytes += b.PrefixBytes;
+            suffixBytes += b.SuffixBytes;
+            generalBytes += b.GeneralBytes;
+            if (b.AnyContainsLf) anyContainsLf = true;
+
+            if (b.UnicodeFallback != null)
+            {
+                unicodeFallback ??= new List<(int, WildcardMatch)>();
+                int baseId = baseIds[c];
+                for (int i = 0; i < b.UnicodeFallback.Count; i++)
+                {
+                    var (lid, m) = b.UnicodeFallback[i];
+                    unicodeFallback.Add((baseId + lid, m));
+                }
+            }
+        }
+
+        if (totalCount == 0)
+            return WildcardSet.CreateEmpty(options);
+
+        (uint SrcAddr, int Length, int PatternId)[]? exactArr = totalExact > 0 ? ArrayPool<(uint, int, int)>.Shared.Rent(totalExact) : null;
+        RadixIndex.BuildItem[]? prefixArr = (totalPrefix + totalPs) > 0 ? ArrayPool<RadixIndex.BuildItem>.Shared.Rent(totalPrefix + totalPs) : null;
+        RadixIndex.BuildItem[]? suffixArr = (totalSuffix + totalPs) > 0 ? ArrayPool<RadixIndex.BuildItem>.Shared.Rent(totalSuffix + totalPs) : null;
+        (uint SrcAddr, int PrefixOffset, int PrefixLen, int SuffixOffset, int SuffixLen, int PatternId)[]? psArr = totalPs > 0 ? ArrayPool<(uint, int, int, int, int, int)>.Shared.Rent(totalPs) : null;
+        (uint SrcAddr, int Length, int PatternId, int MinLength)[]? genPendingArr = totalGen > 0 ? ArrayPool<(uint, int, int, int)>.Shared.Rent(totalGen) : null;
+        GeneralPatternIndex.BuildItem[]? genItemsArr = totalGen > 0 ? ArrayPool<GeneralPatternIndex.BuildItem>.Shared.Rent(totalGen) : null;
+        int[]? bigramFreq = null;
+        int[]? unigramFreq = null;
+
+        try
+        {
+            // Parallel merge & PatternId fixup across chunks.
+            Parallel.For(0, numChunks, c =>
+            {
+                ref readonly ChunkBucket b = ref chunks[c];
+                int baseId = baseIds[c];
+
+                if (b.Exact.Count > 0)
+                {
+                    var src = b.Exact.RawArray!;
+                    int dstOff = exactOffs[c];
+                    for (int i = 0; i < b.Exact.Count; i++)
+                    {
+                        var item = src[i];
+                        exactArr![dstOff + i] = (item.SrcAddr, item.Length, baseId + item.PatternId);
+                    }
+                }
+
+                if (b.Prefix.Count > 0)
+                {
+                    var src = b.Prefix.RawArray!;
+                    int dstOff = prefixOffs[c];
+                    for (int i = 0; i < b.Prefix.Count; i++)
+                    {
+                        var item = src[i];
+                        prefixArr![dstOff + i] = new RadixIndex.BuildItem(item.SrcAddr, item.SrcOffset, item.Length, baseId + item.PatternId);
+                    }
+                }
+
+                if (b.Suffix.Count > 0)
+                {
+                    var src = b.Suffix.RawArray!;
+                    int dstOff = suffixOffs[c];
+                    for (int i = 0; i < b.Suffix.Count; i++)
+                    {
+                        var item = src[i];
+                        suffixArr![dstOff + i] = new RadixIndex.BuildItem(item.SrcAddr, item.SrcOffset, item.Length, baseId + item.PatternId);
+                    }
+                }
+
+                if (b.PrefixSuffix.Count > 0)
+                {
+                    var src = b.PrefixSuffix.RawArray!;
+                    int dstOff = psOffs[c];
+                    for (int i = 0; i < b.PrefixSuffix.Count; i++)
+                    {
+                        var item = src[i];
+                        psArr![dstOff + i] = (item.SrcAddr, item.PrefixOffset, item.PrefixLen, item.SuffixOffset, item.SuffixLen, baseId + item.PatternId);
+                    }
+                }
+
+                if (b.General.Count > 0)
+                {
+                    var src = b.General.RawArray!;
+                    int dstOff = genOffs[c];
+                    for (int i = 0; i < b.General.Count; i++)
+                    {
+                        var item = src[i];
+                        genPendingArr![dstOff + i] = (item.SrcAddr, item.Length, baseId + item.PatternId, item.MinLength);
+                    }
+                }
+            });
+
+            // Sample frequencies ONLY from PrefixSuffix and General (only when needed).
+            if (totalPs > 0)
+            {
+                int stride = totalPs > 2048 ? (totalPs >> 11) : 1;
+                for (int i = 0; i < totalPs; i += stride)
+                {
+                    var (srcAddr, pOff, pLen, sOff, sLen, _) = psArr![i];
+                    RecordFrequencies(source.GetSpan(srcAddr, pOff, pLen), foldAscii, ref bigramFreq, ref unigramFreq);
+                    RecordFrequencies(source.GetSpan(srcAddr, sOff, sLen), foldAscii, ref bigramFreq, ref unigramFreq);
+                }
+
+                for (int i = 0; i < totalPs; i++)
+                {
+                    var (srcAddr, pOff, pLen, sOff, sLen, pid) = psArr![i];
+                    ReadOnlySpan<byte> pSpan = source.GetSpan(srcAddr, pOff, pLen);
+                    ReadOnlySpan<byte> sSpan = source.GetSpan(srcAddr, sOff, sLen);
+
+                    long pScore = ScoreSelectivity(pSpan, foldAscii, bigramFreq, unigramFreq);
+                    long sScore = ScoreSelectivity(sSpan, foldAscii, bigramFreq, unigramFreq);
+
+                    if (pScore < sScore || (pScore == sScore && pLen > sLen))
+                        prefixArr![totalPrefix++] = new RadixIndex.BuildItem(srcAddr, pOff, pLen, pid, srcAddr, sOff, sLen);
+                    else
+                        suffixArr![totalSuffix++] = new RadixIndex.BuildItem(srcAddr, sOff, sLen, pid, srcAddr, pOff, pLen);
+                }
+            }
+
+            if (totalGen > 0)
+            {
+                int stride = totalGen > 2048 ? (totalGen >> 11) : 1;
+                for (int i = 0; i < totalGen; i += stride)
+                {
+                    var (srcAddr, len, _, _) = genPendingArr![i];
+                    RecordLiteralRunFrequencies(source.GetSpan(srcAddr, 0, len), foldAscii, ref bigramFreq, ref unigramFreq);
+                }
+
+                int[]? bf = bigramFreq;
+                int[]? uf = unigramFreq;
+                Parallel.For(0, totalGen, i =>
+                {
+                    var (srcAddr, len, pid, minLen) = genPendingArr![i];
+                    ReadOnlySpan<byte> raw = source.GetSpan(srcAddr, 0, len);
+                    SelectRarestAnchor(raw, foldAscii, bf, uf, out byte anchorLen, out byte a0, out byte a1);
+                    genItemsArr![i] = new GeneralPatternIndex.BuildItem(srcAddr, len, pid, minLen, anchorLen, a0, a1);
+                });
+            }
+
+            long estArena = exactBytes + totalExact * 4L
+                + generalBytes + totalGen * 4L
+                + (prefixBytes + suffixBytes) * 2L + (totalPrefix + totalSuffix) * 24L
+                + 4096L;
+            int initialArenaCap = estArena >= (1L << SlabArena.DefaultSlabByteShift)
+                ? (1 << SlabArena.DefaultSlabByteShift)
+                : (int)estArena;
+
+            var finalArenaWriter = new SlabArenaWriter(initialCapacity: initialArenaCap);
+
+            ExactHashIndex? exactIndex = totalExact > 0
+                ? ExactHashIndex.Build(finalArenaWriter, exactArr.AsSpan(0, totalExact), foldAscii, source)
+                : null;
+
+            RadixIndex? suffixIndex = totalSuffix > 0
+                ? RadixIndex.Build(finalArenaWriter, suffixArr.AsSpan(0, totalSuffix), reversed: true, foldAscii, source)
+                : null;
+
+            RadixIndex? prefixIndex = totalPrefix > 0
+                ? RadixIndex.Build(finalArenaWriter, prefixArr.AsSpan(0, totalPrefix), reversed: false, foldAscii, source)
+                : null;
+
+            GeneralPatternIndex? generalIndex = (totalGen > 0 || (unicodeFallback != null && unicodeFallback.Count > 0))
+                ? GeneralPatternIndex.Build(finalArenaWriter, totalGen > 0 ? genItemsArr.AsSpan(0, totalGen) : ReadOnlySpan<GeneralPatternIndex.BuildItem>.Empty, unicodeFallback, options, source)
+                : null;
+
+            SlabArena arena = finalArenaWriter.Build();
+
+            return new WildcardSet(
+                totalCount,
+                options,
+                singleline,
+                foldAscii,
+                anyContainsLf,
+                arena,
+                exactIndex,
+                suffixIndex,
+                prefixIndex,
+                generalIndex);
+        }
+        finally
+        {
+            if (exactArr != null) ArrayPool<(uint, int, int)>.Shared.Return(exactArr);
+            if (prefixArr != null) ArrayPool<RadixIndex.BuildItem>.Shared.Return(prefixArr);
+            if (suffixArr != null) ArrayPool<RadixIndex.BuildItem>.Shared.Return(suffixArr);
+            if (psArr != null) ArrayPool<(uint, int, int, int, int, int)>.Shared.Return(psArr);
+            if (genPendingArr != null) ArrayPool<(uint, int, int, int)>.Shared.Return(genPendingArr);
+            if (genItemsArr != null) ArrayPool<GeneralPatternIndex.BuildItem>.Shared.Return(genItemsArr);
+            if (bigramFreq != null) ArrayPool<int>.Shared.Return(bigramFreq);
+            if (unigramFreq != null) ArrayPool<int>.Shared.Return(unigramFreq);
         }
     }
 
