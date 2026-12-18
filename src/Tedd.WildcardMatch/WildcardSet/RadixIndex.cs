@@ -1,6 +1,6 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
-using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 #if NET10_0_OR_GREATER
 using System.Numerics;
@@ -58,17 +58,75 @@ internal sealed class RadixIndex
         }
     }
 
-    private sealed class BuildNode
+    private readonly struct KeyEntry
     {
-        internal byte[] Prefix;
-        internal List<int>? WildcardIds;
-        internal List<(int PatternId, uint OtherAddr, int OtherLen)>? VerifyEntries;
-        internal Dictionary<byte, BuildNode>? Children;
+        internal readonly int KeyOffset;
+        internal readonly int KeyLen;
+        internal readonly int PatternId;
+        internal readonly uint OtherArenaAddr;
+        internal readonly int OtherLen;
+
+        internal KeyEntry(int keyOffset, int keyLen, int patternId, uint otherArenaAddr, int otherLen)
+        {
+            KeyOffset = keyOffset;
+            KeyLen = keyLen;
+            PatternId = patternId;
+            OtherArenaAddr = otherArenaAddr;
+            OtherLen = otherLen;
+        }
+    }
+
+    private struct FlatNode
+    {
+        internal int PrefixOffset;
+        internal int PrefixLen;
+        internal int TermStart;
+        internal int WildcardCount;
+        internal int VerifyCount;
+        internal int EdgeStart;
+        internal int ChildCount;
+        internal int SerializedSize;
         internal uint AllocatedAddr;
 
-        internal BuildNode(byte[] prefix)
+        internal FlatNode(int prefixOffset, int prefixLen, int termStart, int wildcardCount, int verifyCount, int edgeStart, int childCount)
         {
-            Prefix = prefix;
+            PrefixOffset = prefixOffset;
+            PrefixLen = prefixLen;
+            TermStart = termStart;
+            WildcardCount = wildcardCount;
+            VerifyCount = verifyCount;
+            EdgeStart = edgeStart;
+            ChildCount = childCount;
+            SerializedSize = ComputeNodeSize(prefixLen, wildcardCount, verifyCount, childCount);
+            AllocatedAddr = 0;
+        }
+    }
+
+    private readonly struct ChildEdge
+    {
+        internal readonly byte Key;
+        internal readonly int ChildNodeIdx;
+
+        internal ChildEdge(byte key, int childNodeIdx)
+        {
+            Key = key;
+            ChildNodeIdx = childNodeIdx;
+        }
+    }
+
+    private readonly struct BfsWork
+    {
+        internal readonly int NodeIdx;
+        internal readonly int Start;
+        internal readonly int End;
+        internal readonly int Depth;
+
+        internal BfsWork(int nodeIdx, int start, int end, int depth)
+        {
+            NodeIdx = nodeIdx;
+            Start = start;
+            End = end;
+            Depth = depth;
         }
     }
 
@@ -79,69 +137,254 @@ internal sealed class RadixIndex
         bool asciiIgnoreCase,
         SlabArenaWriter staging)
     {
-        var root = new BuildNode(Array.Empty<byte>());
-
-        for (int i = 0; i < items.Length; i++)
+        int n = items.Length;
+        if (n == 0)
         {
-            BuildItem item = items[i];
-            ReadOnlySpan<byte> raw = staging.GetStagingSpan(item.SrcAddr, item.Length);
-            byte[] key = NormalizeKey(raw, reversed, asciiIgnoreCase);
+            uint emptyRoot = arena.Allocate(1, out Span<byte> emptyDst);
+            emptyDst[0] = KindNode0;
+            return new RadixIndex(emptyRoot);
+        }
 
-            uint otherArenaAddr = 0;
-            if (item.OtherLength > 0)
+        int totalKeyBytes = 0;
+        for (int i = 0; i < n; i++)
+            totalKeyBytes += items[i].Length;
+
+        int maxNodes = n * 2 + 2;
+        byte[] keyBuf = ArrayPool<byte>.Shared.Rent(totalKeyBytes > 0 ? totalKeyBytes : 1);
+        KeyEntry[] entries = ArrayPool<KeyEntry>.Shared.Rent(n);
+        KeyEntry[] scratch = ArrayPool<KeyEntry>.Shared.Rent(n);
+        FlatNode[] nodes = ArrayPool<FlatNode>.Shared.Rent(maxNodes);
+        ChildEdge[] edges = ArrayPool<ChildEdge>.Shared.Rent(maxNodes);
+        BfsWork[] queue = ArrayPool<BfsWork>.Shared.Rent(maxNodes);
+
+        try
+        {
+            // Step 1: Normalize all keys into a single contiguous buffer and write verified other-sides to arena.
+            int keyPos = 0;
+            for (int i = 0; i < n; i++)
             {
-                ReadOnlySpan<byte> rawOther = staging.GetStagingSpan(item.OtherSrcAddr, item.OtherLength);
-                otherArenaAddr = WriteNormalizedOther(arena, rawOther, asciiIgnoreCase);
+                BuildItem item = items[i];
+                int len = item.Length;
+                if (len > 0)
+                {
+                    ReadOnlySpan<byte> raw = staging.GetStagingSpan(item.SrcAddr, len);
+                    NormalizeKeyInto(raw, keyBuf.AsSpan(keyPos, len), reversed, asciiIgnoreCase);
+                }
+
+                uint otherArenaAddr = 0;
+                if (item.OtherLength > 0)
+                {
+                    ReadOnlySpan<byte> rawOther = staging.GetStagingSpan(item.OtherSrcAddr, item.OtherLength);
+                    otherArenaAddr = WriteNormalizedOther(arena, rawOther, asciiIgnoreCase);
+                }
+
+                entries[i] = new KeyEntry(keyPos, len, item.PatternId, otherArenaAddr, item.OtherLength);
+                keyPos += len;
             }
 
-            Insert(root, key, item.PatternId, otherArenaAddr, item.OtherLength);
-        }
+            // Step 2: BFS MSD-radix partitioning directly into FlatNode[] in BFS order.
+            Span<int> counts = stackalloc int[256];
+            counts.Clear();
+            Span<int> offsets = stackalloc int[256];
 
-        // BFS ordering so upper hot levels sit contiguously in L1/L2 cache.
-        var bfs = new List<BuildNode>();
-        bfs.Add(root);
-        for (int i = 0; i < bfs.Count; i++)
-        {
-            BuildNode node = bfs[i];
-            if (node.Children != null && node.Children.Count > 0)
+            int nodeCount = 1;
+            int edgeCount = 0;
+            int qHead = 0;
+            int qTail = 0;
+            queue[qTail++] = new BfsWork(0, 0, n, 0);
+
+            while (qHead < qTail)
             {
-                byte[] keys = new byte[node.Children.Count];
-                int k = 0;
-                foreach (byte key in node.Children.Keys) keys[k++] = key;
-                Array.Sort(keys);
-                for (int j = 0; j < keys.Length; j++)
-                    bfs.Add(node.Children[keys[j]]);
+                BfsWork w = queue[qHead++];
+                int start = w.Start;
+                int end = w.End;
+                int depth = w.Depth;
+                int count = end - start;
+
+                if (count == 1)
+                {
+                    ref readonly KeyEntry e = ref entries[start];
+                    int prefLen = e.KeyLen - depth;
+                    int wc = e.OtherLen == 0 ? 1 : 0;
+                    int vc = e.OtherLen > 0 ? 1 : 0;
+                    nodes[w.NodeIdx] = new FlatNode(e.KeyOffset + depth, prefLen, start, wc, vc, 0, 0);
+                    continue;
+                }
+
+                // Compute longest common prefix across entries[start..end] starting at depth.
+                ref readonly KeyEntry e0 = ref entries[start];
+                int lcp = e0.KeyLen - depth;
+                int refOff = e0.KeyOffset + depth;
+                if (lcp > 0)
+                {
+                    for (int i = start + 1; i < end; i++)
+                    {
+                        ref readonly KeyEntry ei = ref entries[i];
+                        int rem = ei.KeyLen - depth;
+                        if (rem < lcp) lcp = rem;
+                        if (lcp == 0) break;
+
+                        int curOff = ei.KeyOffset + depth;
+#if NET10_0_OR_GREATER
+                        lcp = keyBuf.AsSpan(refOff, lcp).CommonPrefixLength(keyBuf.AsSpan(curOff, lcp));
+#else
+                        int k = 0;
+                        while (k < lcp && keyBuf[refOff + k] == keyBuf[curOff + k]) k++;
+                        lcp = k;
+#endif
+                        if (lcp == 0) break;
+                    }
+                }
+
+                int nextDepth = depth + lcp;
+
+                // Separate terminals (KeyLen == nextDepth) to entries[start..termEnd) and non-terminals to scratch[0..nonTermCount).
+                int termWrite = start;
+                int nonTermCount = 0;
+                int wildcardCount = 0;
+                int verifyCount = 0;
+
+                for (int i = start; i < end; i++)
+                {
+                    KeyEntry ei = entries[i];
+                    if (ei.KeyLen == nextDepth)
+                    {
+                        entries[termWrite++] = ei;
+                        if (ei.OtherLen == 0) wildcardCount++;
+                        else verifyCount++;
+                    }
+                    else
+                    {
+                        scratch[nonTermCount++] = ei;
+                    }
+                }
+
+                int edgeStart = edgeCount;
+                int childCount = 0;
+
+                if (nonTermCount == 1)
+                {
+                    entries[termWrite] = scratch[0];
+                    byte b = keyBuf[scratch[0].KeyOffset + nextDepth];
+                    int childIdx = nodeCount++;
+                    edges[edgeCount++] = new ChildEdge(b, childIdx);
+                    queue[qTail++] = new BfsWork(childIdx, termWrite, termWrite + 1, nextDepth + 1);
+                    childCount = 1;
+                }
+                else if (nonTermCount > 1 && nonTermCount <= 16)
+                {
+                    // Small fanout: copy back and insertion-sort by branch byte (no 256-bin histogram).
+                    for (int i = 0; i < nonTermCount; i++)
+                    {
+                        KeyEntry cur = scratch[i];
+                        byte curByte = keyBuf[cur.KeyOffset + nextDepth];
+                        int j = i - 1;
+                        while (j >= 0 && keyBuf[entries[termWrite + j].KeyOffset + nextDepth] > curByte)
+                        {
+                            entries[termWrite + j + 1] = entries[termWrite + j];
+                            j--;
+                        }
+                        entries[termWrite + j + 1] = cur;
+                    }
+
+                    int pos = termWrite;
+                    while (pos < end)
+                    {
+                        byte b = keyBuf[entries[pos].KeyOffset + nextDepth];
+                        int runEnd = pos + 1;
+                        while (runEnd < end && keyBuf[entries[runEnd].KeyOffset + nextDepth] == b)
+                            runEnd++;
+
+                        int childIdx = nodeCount++;
+                        edges[edgeCount++] = new ChildEdge(b, childIdx);
+                        queue[qTail++] = new BfsWork(childIdx, pos, runEnd, nextDepth + 1);
+                        childCount++;
+                        pos = runEnd;
+                    }
+                }
+                else if (nonTermCount > 16)
+                {
+                    // Large fanout: single-pass 256-way counting sort from scratch directly into entries[termWrite..end).
+                    int minByte = 255;
+                    int maxByte = 0;
+                    for (int i = 0; i < nonTermCount; i++)
+                    {
+                        int b = keyBuf[scratch[i].KeyOffset + nextDepth];
+                        counts[b]++;
+                        if (b < minByte) minByte = b;
+                        if (b > maxByte) maxByte = b;
+                    }
+
+                    int running = termWrite;
+                    for (int b = minByte; b <= maxByte; b++)
+                    {
+                        int c = counts[b];
+                        if (c > 0)
+                        {
+                            offsets[b] = running;
+                            int childIdx = nodeCount++;
+                            edges[edgeCount++] = new ChildEdge((byte)b, childIdx);
+                            queue[qTail++] = new BfsWork(childIdx, running, running + c, nextDepth + 1);
+                            childCount++;
+                            running += c;
+                            counts[b] = 0;
+                        }
+                    }
+
+                    for (int i = 0; i < nonTermCount; i++)
+                    {
+                        KeyEntry ei = scratch[i];
+                        int b = keyBuf[ei.KeyOffset + nextDepth];
+                        entries[offsets[b]++] = ei;
+                    }
+                }
+
+                nodes[w.NodeIdx] = new FlatNode(refOff, lcp, start, wildcardCount, verifyCount, edgeStart, childCount);
             }
-        }
 
-        // Pass 1: allocate every node's arena address up front (no backpatching needed).
-        for (int i = 0; i < bfs.Count; i++)
+            // Pass 1: allocate every node's arena address up front (already in BFS order).
+            for (int i = 0; i < nodeCount; i++)
+            {
+                nodes[i].AllocatedAddr = arena.Allocate(nodes[i].SerializedSize, out _);
+            }
+
+            // Pass 2: serialize every node into its allocated arena span.
+            for (int i = 0; i < nodeCount; i++)
+            {
+                ref readonly FlatNode node = ref nodes[i];
+                SerializeFlatNode(in node, keyBuf, entries, nodes, edges, arena.GetWritableSpan(node.AllocatedAddr, node.SerializedSize));
+            }
+
+            return new RadixIndex(nodes[0].AllocatedAddr);
+        }
+        finally
         {
-            BuildNode node = bfs[i];
-            int size = ComputeNodeSize(node);
-            node.AllocatedAddr = arena.Allocate(size, out _);
+            ArrayPool<byte>.Shared.Return(keyBuf);
+            ArrayPool<KeyEntry>.Shared.Return(entries);
+            ArrayPool<KeyEntry>.Shared.Return(scratch);
+            ArrayPool<FlatNode>.Shared.Return(nodes);
+            ArrayPool<ChildEdge>.Shared.Return(edges);
+            ArrayPool<BfsWork>.Shared.Return(queue);
         }
-
-        // Pass 2: serialize every node into its allocated arena span.
-        for (int i = 0; i < bfs.Count; i++)
-        {
-            BuildNode node = bfs[i];
-            int size = ComputeNodeSize(node);
-            SerializeNode(node, arena.GetWritableSpan(node.AllocatedAddr, size));
-        }
-
-        return new RadixIndex(root.AllocatedAddr);
     }
 
-    private static byte[] NormalizeKey(ReadOnlySpan<byte> raw, bool reversed, bool asciiIgnoreCase)
+    private static void NormalizeKeyInto(ReadOnlySpan<byte> raw, Span<byte> dst, bool reversed, bool asciiIgnoreCase)
     {
-        var key = new byte[raw.Length];
         if (reversed)
         {
-            for (int i = 0; i < raw.Length; i++)
+            int last = raw.Length - 1;
+            if (asciiIgnoreCase)
             {
-                byte c = raw[raw.Length - 1 - i];
-                key[i] = asciiIgnoreCase && (uint)(c - 'A') <= 25u ? (byte)(c | 0x20) : c;
+                for (int i = 0; i < raw.Length; i++)
+                {
+                    byte c = raw[last - i];
+                    dst[i] = (uint)(c - 'A') <= 25u ? (byte)(c | 0x20) : c;
+                }
+            }
+            else
+            {
+                for (int i = 0; i < raw.Length; i++)
+                    dst[i] = raw[last - i];
             }
         }
         else if (asciiIgnoreCase)
@@ -149,14 +392,13 @@ internal sealed class RadixIndex
             for (int i = 0; i < raw.Length; i++)
             {
                 byte c = raw[i];
-                key[i] = (uint)(c - 'A') <= 25u ? (byte)(c | 0x20) : c;
+                dst[i] = (uint)(c - 'A') <= 25u ? (byte)(c | 0x20) : c;
             }
         }
         else
         {
-            raw.CopyTo(key);
+            raw.CopyTo(dst);
         }
-        return key;
     }
 
     private static uint WriteNormalizedOther(SlabArenaWriter arena, ReadOnlySpan<byte> rawOther, bool asciiIgnoreCase)
@@ -171,85 +413,7 @@ internal sealed class RadixIndex
         return addr;
     }
 
-    private static void Insert(BuildNode root, byte[] key, int patternId, uint otherArenaAddr, int otherLen)
-    {
-        BuildNode current = root;
-        int pos = 0;
-
-        while (true)
-        {
-            if (pos == key.Length)
-            {
-                AttachTerminal(current, patternId, otherArenaAddr, otherLen);
-                return;
-            }
-
-            byte nextByte = key[pos];
-            if (current.Children == null || !current.Children.TryGetValue(nextByte, out BuildNode? child))
-            {
-                int rem = key.Length - pos - 1;
-                byte[] remPrefix = rem == 0 ? Array.Empty<byte>() : key.AsSpan(pos + 1, rem).ToArray();
-                var leaf = new BuildNode(remPrefix);
-                AttachTerminal(leaf, patternId, otherArenaAddr, otherLen);
-                current.Children ??= new Dictionary<byte, BuildNode>();
-                current.Children[nextByte] = leaf;
-                return;
-            }
-
-            pos++;
-            byte[] childPrefix = child.Prefix;
-            int common = 0;
-            int maxCommon = Math.Min(childPrefix.Length, key.Length - pos);
-            while (common < maxCommon && childPrefix[common] == key[pos + common])
-                common++;
-
-            if (common == childPrefix.Length)
-            {
-                pos += common;
-                current = child;
-                continue;
-            }
-
-            // Split child at `common`.
-            var split = new BuildNode(common == 0 ? Array.Empty<byte>() : childPrefix.AsSpan(0, common).ToArray());
-            split.Children = new Dictionary<byte, BuildNode>(2);
-
-            byte oldBranchByte = childPrefix[common];
-            int oldRem = childPrefix.Length - common - 1;
-            child.Prefix = oldRem == 0 ? Array.Empty<byte>() : childPrefix.AsSpan(common + 1, oldRem).ToArray();
-            split.Children[oldBranchByte] = child;
-            current.Children[nextByte] = split;
-
-            pos += common;
-            if (pos == key.Length)
-            {
-                AttachTerminal(split, patternId, otherArenaAddr, otherLen);
-                return;
-            }
-
-            byte newBranchByte = key[pos];
-            int newRem = key.Length - pos - 1;
-            var newLeaf = new BuildNode(newRem == 0 ? Array.Empty<byte>() : key.AsSpan(pos + 1, newRem).ToArray());
-            AttachTerminal(newLeaf, patternId, otherArenaAddr, otherLen);
-            split.Children[newBranchByte] = newLeaf;
-            return;
-        }
-    }
-
-    private static void AttachTerminal(BuildNode node, int patternId, uint otherArenaAddr, int otherLen)
-    {
-        if (otherLen > 0)
-        {
-            node.VerifyEntries ??= new List<(int, uint, int)>(1);
-            node.VerifyEntries.Add((patternId, otherArenaAddr, otherLen));
-        }
-        else
-        {
-            node.WildcardIds ??= new List<int>(1);
-            node.WildcardIds.Add(patternId);
-        }
-    }
-
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static byte GetNodeKind(int childCount) =>
         childCount == 0 ? KindNode0 :
         childCount <= 4 ? KindNode4 :
@@ -257,20 +421,19 @@ internal sealed class RadixIndex
         childCount <= 48 ? KindNode48 :
         KindNode256;
 
-    private static int ComputeNodeSize(BuildNode node)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ComputeNodeSize(int prefixLen, int wildcardCount, int verifyCount, int childCount)
     {
         int size = 1;
-        int prefixLen = node.Prefix.Length;
         if (prefixLen > 0)
             size += (prefixLen <= 255 ? 1 : 2) + prefixLen;
 
-        if (node.WildcardIds != null && node.WildcardIds.Count > 0)
-            size += node.WildcardIds.Count == 1 ? 4 : 2 + 4 * node.WildcardIds.Count;
+        if (wildcardCount > 0)
+            size += wildcardCount == 1 ? 4 : 2 + 4 * wildcardCount;
 
-        if (node.VerifyEntries != null && node.VerifyEntries.Count > 0)
-            size += 2 + VerifyEntrySize * node.VerifyEntries.Count;
+        if (verifyCount > 0)
+            size += 2 + VerifyEntrySize * verifyCount;
 
-        int childCount = node.Children?.Count ?? 0;
         switch (GetNodeKind(childCount))
         {
             case KindNode0:
@@ -291,27 +454,33 @@ internal sealed class RadixIndex
         return size;
     }
 
-    private static void SerializeNode(BuildNode node, Span<byte> dst)
+    private static void SerializeFlatNode(
+        in FlatNode node,
+        byte[] keyBuf,
+        KeyEntry[] entries,
+        FlatNode[] nodes,
+        ChildEdge[] edges,
+        Span<byte> dst)
     {
-        int childCount = node.Children?.Count ?? 0;
+        int childCount = node.ChildCount;
         byte kind = GetNodeKind(childCount);
         byte header = kind;
 
-        int prefixLen = node.Prefix.Length;
+        int prefixLen = node.PrefixLen;
         if (prefixLen > 0)
         {
             header |= FlagHasPrefix;
             if (prefixLen > 255) header |= FlagExtendedPrefixLen;
         }
 
-        int wildcardCount = node.WildcardIds?.Count ?? 0;
+        int wildcardCount = node.WildcardCount;
         if (wildcardCount > 0)
         {
             header |= FlagWildcardTerminal;
             if (wildcardCount > 1) header |= FlagMultipleWildcardIds;
         }
 
-        int verifyCount = node.VerifyEntries?.Count ?? 0;
+        int verifyCount = node.VerifyCount;
         if (verifyCount > 0) header |= FlagVerifyList;
 
         int pos = 0;
@@ -328,23 +497,34 @@ internal sealed class RadixIndex
                 BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(pos), (ushort)prefixLen);
                 pos += 2;
             }
-            node.Prefix.AsSpan().CopyTo(dst.Slice(pos, prefixLen));
+            keyBuf.AsSpan(node.PrefixOffset, prefixLen).CopyTo(dst.Slice(pos, prefixLen));
             pos += prefixLen;
         }
 
+        int termEnd = node.TermStart + wildcardCount + verifyCount;
         if (wildcardCount == 1)
         {
-            BinaryPrimitives.WriteInt32LittleEndian(dst.Slice(pos), node.WildcardIds![0]);
-            pos += 4;
+            for (int i = node.TermStart; i < termEnd; i++)
+            {
+                if (entries[i].OtherLen == 0)
+                {
+                    BinaryPrimitives.WriteInt32LittleEndian(dst.Slice(pos), entries[i].PatternId);
+                    pos += 4;
+                    break;
+                }
+            }
         }
         else if (wildcardCount > 1)
         {
             BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(pos), (ushort)wildcardCount);
             pos += 2;
-            for (int i = 0; i < wildcardCount; i++)
+            for (int i = node.TermStart; i < termEnd; i++)
             {
-                BinaryPrimitives.WriteInt32LittleEndian(dst.Slice(pos), node.WildcardIds![i]);
-                pos += 4;
+                if (entries[i].OtherLen == 0)
+                {
+                    BinaryPrimitives.WriteInt32LittleEndian(dst.Slice(pos), entries[i].PatternId);
+                    pos += 4;
+                }
             }
         }
 
@@ -352,31 +532,30 @@ internal sealed class RadixIndex
         {
             BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(pos), (ushort)verifyCount);
             pos += 2;
-            for (int i = 0; i < verifyCount; i++)
+            for (int i = node.TermStart; i < termEnd; i++)
             {
-                var (pid, otherAddr, otherLen) = node.VerifyEntries![i];
-                BinaryPrimitives.WriteInt32LittleEndian(dst.Slice(pos), pid);
-                BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(pos + 4), otherAddr);
-                BinaryPrimitives.WriteInt32LittleEndian(dst.Slice(pos + 8), otherLen);
-                pos += VerifyEntrySize;
+                ref readonly KeyEntry e = ref entries[i];
+                if (e.OtherLen > 0)
+                {
+                    BinaryPrimitives.WriteInt32LittleEndian(dst.Slice(pos), e.PatternId);
+                    BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(pos + 4), e.OtherArenaAddr);
+                    BinaryPrimitives.WriteInt32LittleEndian(dst.Slice(pos + 8), e.OtherLen);
+                    pos += VerifyEntrySize;
+                }
             }
         }
 
         if (childCount == 0) return;
 
-        byte[] keys = new byte[childCount];
-        int k = 0;
-        foreach (byte key in node.Children!.Keys) keys[k++] = key;
-        Array.Sort(keys);
-
+        int edgeStart = node.EdgeStart;
         switch (kind)
         {
             case KindNode4:
                 dst[pos++] = (byte)childCount;
-                for (int i = 0; i < childCount; i++) dst[pos++] = keys[i];
+                for (int i = 0; i < childCount; i++) dst[pos++] = edges[edgeStart + i].Key;
                 for (int i = 0; i < childCount; i++)
                 {
-                    BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(pos), node.Children[keys[i]].AllocatedAddr);
+                    BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(pos), nodes[edges[edgeStart + i].ChildNodeIdx].AllocatedAddr);
                     pos += 4;
                 }
                 break;
@@ -384,11 +563,11 @@ internal sealed class RadixIndex
             case KindNode16:
                 dst[pos++] = (byte)childCount;
                 dst.Slice(pos, 16).Clear();
-                for (int i = 0; i < childCount; i++) dst[pos + i] = keys[i];
+                for (int i = 0; i < childCount; i++) dst[pos + i] = edges[edgeStart + i].Key;
                 pos += 16;
                 for (int i = 0; i < childCount; i++)
                 {
-                    BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(pos), node.Children[keys[i]].AllocatedAddr);
+                    BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(pos), nodes[edges[edgeStart + i].ChildNodeIdx].AllocatedAddr);
                     pos += 4;
                 }
                 break;
@@ -397,11 +576,11 @@ internal sealed class RadixIndex
                 dst[pos++] = (byte)childCount;
                 dst.Slice(pos, 256).Clear();
                 for (int i = 0; i < childCount; i++)
-                    dst[pos + keys[i]] = (byte)(i + 1);
+                    dst[pos + edges[edgeStart + i].Key] = (byte)(i + 1);
                 pos += 256;
                 for (int i = 0; i < childCount; i++)
                 {
-                    BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(pos), node.Children[keys[i]].AllocatedAddr);
+                    BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(pos), nodes[edges[edgeStart + i].ChildNodeIdx].AllocatedAddr);
                     pos += 4;
                 }
                 break;
@@ -410,8 +589,8 @@ internal sealed class RadixIndex
                 dst.Slice(pos, 256 * 4).Clear();
                 for (int i = 0; i < childCount; i++)
                 {
-                    byte key = keys[i];
-                    BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(pos + key * 4), node.Children[key].AllocatedAddr);
+                    ChildEdge edge = edges[edgeStart + i];
+                    BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(pos + edge.Key * 4), nodes[edge.ChildNodeIdx].AllocatedAddr);
                 }
                 break;
         }
