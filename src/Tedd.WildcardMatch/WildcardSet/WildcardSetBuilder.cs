@@ -880,9 +880,9 @@ public sealed class WildcardSetBuilder
                 });
             }
 
-            long estArena = exactBytes + totalExact * 4L
-                + generalBytes + totalGen * 4L
-                + (prefixBytes + suffixBytes) + (totalPrefix + totalSuffix) * 28L
+            long estArena = exactBytes + totalExact * 5L
+                + generalBytes + totalGen * 5L
+                + (prefixBytes + suffixBytes) + (totalPrefix + totalSuffix) * 12L
                 + 4096L;
             int initialArenaCap = estArena >= (1L << SlabArena.DefaultSlabByteShift)
                 ? (1 << SlabArena.DefaultSlabByteShift)
@@ -1177,9 +1177,9 @@ public sealed class WildcardSetBuilder
             try
             {
                 // Pre-size finalArenaWriter to eliminate geometric doubling copies.
-                long estArena = exactBytes + exactItems.Count * 4L
-                    + generalBytes + generalCount * 4L
-                    + (prefixBytes + suffixBytes) * 2L + (prefixItems.Count + suffixItems.Count) * 24L
+                long estArena = exactBytes + exactItems.Count * 5L
+                    + generalBytes + generalCount * 5L
+                    + (prefixBytes + suffixBytes) + (prefixItems.Count + suffixItems.Count) * 12L
                     + 4096L;
                 int initialArenaCap = estArena >= (1L << SlabArena.DefaultSlabByteShift)
                     ? (1 << SlabArena.DefaultSlabByteShift)
