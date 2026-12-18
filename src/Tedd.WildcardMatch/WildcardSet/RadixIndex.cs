@@ -229,197 +229,255 @@ internal sealed class RadixIndex
                 }
             });
 
-            // Step 2: Compute root LCP and partition into up to 256 independent top-level buckets.
-            ref readonly KeyEntry e0 = ref entries[0];
-            int lcp = e0.KeyLen;
-            int refOff = e0.KeyOffset;
-            if (lcp > 0)
-            {
-                lcp = ShrinkLcp(keyBuf, refOff, lcp, in entries[n - 1], 0);
-                if (lcp > 0 && n > 2)
-                    lcp = ShrinkLcp(keyBuf, refOff, lcp, in entries[n >> 1], 0);
-                if (lcp > 0)
-                {
-                    for (int i = 1; i < n - 1; i++)
-                    {
-                        lcp = ShrinkLcp(keyBuf, refOff, lcp, in entries[i], 0);
-                        if (lcp == 0) break;
-                    }
-                }
-            }
+            // Step 2: Expand top 1-2+ levels until all pending subtrees are <= splitThreshold (eliminates TLD skew across cores).
+            int splitThreshold = Math.Max(1024, n >> 4);
+            const int MaxTopNodes = 1024;
+            FlatNode[] topNodes = ArrayPool<FlatNode>.Shared.Rent(MaxTopNodes);
+            ChildEdge[] topEdges = ArrayPool<ChildEdge>.Shared.Rent(MaxTopNodes * 2);
+            BfsWork[] topQueue = ArrayPool<BfsWork>.Shared.Rent(MaxTopNodes * 2);
+            BfsWork[] parallelTasks = ArrayPool<BfsWork>.Shared.Rent(MaxTopNodes * 2);
+            int[] topBfsOrder = ArrayPool<int>.Shared.Rent(MaxTopNodes);
 
-            Span<int> counts = stackalloc int[256];
-            counts.Clear();
-            Span<int> offsets = stackalloc int[256];
-
-            int termWrite = 0;
-            int nonTermCount = 0;
-            int wildcardCount = 0;
-            int verifyCount = 0;
-            int minByte = 255;
-            int maxByte = 0;
-
-            for (int i = 0; i < n; i++)
-            {
-                KeyEntry ei = entries[i];
-                if (ei.KeyLen == lcp)
-                {
-                    entries[termWrite++] = ei;
-                    if (ei.OtherLen == 0) wildcardCount++;
-                    else verifyCount++;
-                }
-                else
-                {
-                    int b = keyBuf[ei.KeyOffset + lcp];
-                    counts[b]++;
-                    if (b < minByte) minByte = b;
-                    if (b > maxByte) maxByte = b;
-                    scratch[nonTermCount++] = ei;
-                }
-            }
-
-            if (nonTermCount == 0)
-            {
-                // All keys are identical root terminals.
-                var rootOnly = new FlatNode(refOff, lcp, 0, wildcardCount, verifyCount, 0, 0);
-                uint rootAddrOnly = arena.Allocate(rootOnly.SerializedSize, out Span<byte> rootSpanOnly);
-                rootOnly.AllocatedAddr = rootAddrOnly;
-                SerializeFlatNode(in rootOnly, keyBuf, entries, Array.Empty<FlatNode>(), Array.Empty<ChildEdge>(), rootSpanOnly);
-                return new RadixIndex(rootAddrOnly);
-            }
-
-            byte[] bucketKeys = new byte[256];
-            int[] bucketStarts = new int[256];
-            int[] bucketEnds = new int[256];
-            int bucketCount = 0;
-            int running = termWrite;
-
-            for (int b = minByte; b <= maxByte; b++)
-            {
-                int c = counts[b];
-                if (c > 0)
-                {
-                    offsets[b] = running;
-                    bucketKeys[bucketCount] = (byte)b;
-                    bucketStarts[bucketCount] = running;
-                    bucketEnds[bucketCount] = running + c;
-                    bucketCount++;
-                    running += c;
-                }
-            }
-
-            for (int i = 0; i < nonTermCount; i++)
-            {
-                KeyEntry ei = scratch[i];
-                int b = keyBuf[ei.KeyOffset + lcp];
-                entries[offsets[b]++] = ei;
-            }
-
-            // Step 3: Build every top-level bucket's DFS subtree + local BFS layout in parallel.
-            var results = new SubtreeBuildResult[bucketCount];
-            int childDepth = lcp + 1;
+            SubtreeBuildResult[]? results = null;
+            int taskCount = 0;
 
             try
             {
-                Parallel.For(0, bucketCount, bIdx =>
+                Span<int> counts = stackalloc int[256];
+                counts.Clear();
+                Span<int> offsets = stackalloc int[256];
+
+                int topNodeCount = 1;
+                int topEdgeCount = 0;
+                int tqHead = 0;
+                int tqTail = 0;
+                topQueue[tqTail++] = new BfsWork(0, 0, n, 0);
+
+                while (tqHead < tqTail)
                 {
-                    results[bIdx] = BuildSubtree(keyBuf, entries, bucketStarts[bIdx], bucketEnds[bIdx], childDepth);
-                });
+                    BfsWork w = topQueue[tqHead++];
+                    int start = w.Start;
+                    int end = w.End;
+                    int depth = w.Depth;
+                    int count = end - start;
 
-                // Step 4: Reserve root and one contiguous slab slice per bucket (sequential, <0.01 ms).
-                int rootSize = ComputeNodeSize(lcp, wildcardCount, verifyCount, bucketCount);
-                uint rootAddr = arena.Allocate(rootSize, out Span<byte> rootSpan);
-
-                var rootEdges = new ChildEdge[bucketCount];
-                var bucketRoots = new FlatNode[bucketCount];
-
-                for (int bIdx = 0; bIdx < bucketCount; bIdx++)
-                {
-                    ref SubtreeBuildResult res = ref results[bIdx];
-                    if (arena.TryReserveContiguous(res.TotalAlignedBytes, out uint baseAddr, out byte[] slab, out int slabByteOffset))
+                    // If small enough or top-node budget exhausted, defer to parallel worker pool.
+                    if (w.NodeIdx != 0 && (count <= splitThreshold || topNodeCount + 256 >= MaxTopNodes))
                     {
-                        res.BaseAddr = baseAddr;
-                        res.Slab = slab;
-                        res.SlabByteOffset = slabByteOffset;
-                        res.Contiguous = true;
-                        bucketRoots[bIdx].AllocatedAddr = baseAddr;
+                        parallelTasks[taskCount++] = w;
+                        continue;
                     }
-                    else
+
+                    ref readonly KeyEntry e0 = ref entries[start];
+                    int lcp = e0.KeyLen - depth;
+                    int refOff = e0.KeyOffset + depth;
+                    if (lcp > 0)
                     {
-                        // Single bucket exceeds slab size (>16 MiB): allocate nodes individually on main thread.
-                        res.Contiguous = false;
-                        FlatNode[] sNodes = res.Nodes!;
-                        int[] sBfs = res.BfsOrder!;
-                        for (int i = 0; i < res.BfsCount; i++)
+                        lcp = ShrinkLcp(keyBuf, refOff, lcp, in entries[end - 1], depth);
+                        if (lcp > 0 && count > 2)
+                            lcp = ShrinkLcp(keyBuf, refOff, lcp, in entries[start + (count >> 1)], depth);
+                        if (lcp > 0)
                         {
-                            ref FlatNode fn = ref sNodes[sBfs[i]];
-                            fn.AllocatedAddr = arena.Allocate(fn.SerializedSize, out _);
+                            for (int i = start + 1; i < end - 1; i++)
+                            {
+                                lcp = ShrinkLcp(keyBuf, refOff, lcp, in entries[i], depth);
+                                if (lcp == 0) break;
+                            }
                         }
-                        bucketRoots[bIdx].AllocatedAddr = sNodes[0].AllocatedAddr;
                     }
-                    rootEdges[bIdx] = new ChildEdge(bucketKeys[bIdx], bIdx);
+
+                    int nextDepth = depth + lcp;
+                    int termWrite = start;
+                    int nonTermCount = 0;
+                    int wildcardCount = 0;
+                    int verifyCount = 0;
+                    int minByte = 255;
+                    int maxByte = 0;
+
+                    for (int i = start; i < end; i++)
+                    {
+                        KeyEntry ei = entries[i];
+                        if (ei.KeyLen == nextDepth)
+                        {
+                            entries[termWrite++] = ei;
+                            if (ei.OtherLen == 0) wildcardCount++;
+                            else verifyCount++;
+                        }
+                        else
+                        {
+                            int b = keyBuf[ei.KeyOffset + nextDepth];
+                            counts[b]++;
+                            if (b < minByte) minByte = b;
+                            if (b > maxByte) maxByte = b;
+                            scratch[nonTermCount++] = ei;
+                        }
+                    }
+
+                    int edgeStart = topEdgeCount;
+                    int childCount = 0;
+
+                    if (nonTermCount > 0)
+                    {
+                        int running = termWrite;
+                        for (int b = minByte; b <= maxByte; b++)
+                        {
+                            int c = counts[b];
+                            if (c > 0)
+                            {
+                                offsets[b] = running;
+                                int childIdx = topNodeCount++;
+                                topEdges[topEdgeCount++] = new ChildEdge((byte)b, childIdx);
+                                topQueue[tqTail++] = new BfsWork(childIdx, running, running + c, nextDepth + 1);
+                                childCount++;
+                                running += c;
+                                counts[b] = 0;
+                            }
+                        }
+
+                        for (int i = 0; i < nonTermCount; i++)
+                        {
+                            KeyEntry ei = scratch[i];
+                            int b = keyBuf[ei.KeyOffset + nextDepth];
+                            entries[offsets[b]++] = ei;
+                        }
+                    }
+
+                    topNodes[w.NodeIdx] = new FlatNode(refOff, lcp, start, wildcardCount, verifyCount, edgeStart, childCount);
                 }
 
-                // Serialize root node.
-                var rootNode = new FlatNode(refOff, lcp, 0, wildcardCount, verifyCount, 0, bucketCount);
-                rootNode.AllocatedAddr = rootAddr;
-                SerializeFlatNode(in rootNode, keyBuf, entries, bucketRoots, rootEdges, rootSpan);
-
-                // Step 5: Serialize all contiguous subtrees into their disjoint slab slices in parallel!
-                Parallel.For(0, bucketCount, bIdx =>
+                // Step 3: Build all balanced subtrees in parallel across all cores.
+                results = taskCount > 0 ? new SubtreeBuildResult[taskCount] : Array.Empty<SubtreeBuildResult>();
+                if (taskCount > 0)
                 {
-                    ref SubtreeBuildResult res = ref results[bIdx];
-                    FlatNode[] sNodes = res.Nodes!;
-                    ChildEdge[] sEdges = res.Edges!;
-                    int[] sBfs = res.BfsOrder!;
-                    int bfsCount = res.BfsCount;
-
-                    if (res.Contiguous)
+                    Parallel.For(0, taskCount, tIdx =>
                     {
-                        uint baseAddr = res.BaseAddr;
-                        byte[] slab = res.Slab!;
-                        int slabBase = res.SlabByteOffset;
+                        BfsWork task = parallelTasks[tIdx];
+                        results[tIdx] = BuildSubtree(keyBuf, entries, task.Start, task.End, task.Depth);
+                    });
+                }
 
-                        // Pass A: assign each node's final arena address from its local byte offset (stored in AllocatedAddr).
-                        for (int i = 0; i < bfsCount; i++)
+                // Step 4: Reserve top-level internal nodes (in BFS order) and one contiguous slab slice per parallel subtree.
+                // Mark which topNode indices are parallel roots so we don't allocate them twice.
+                Span<int> nodeToTask = stackalloc int[topNodeCount];
+                nodeToTask.Fill(-1);
+                for (int tIdx = 0; tIdx < taskCount; tIdx++)
+                    nodeToTask[parallelTasks[tIdx].NodeIdx] = tIdx;
+
+                int topBfsHead = 0;
+                int topBfsTail = 0;
+                topBfsOrder[topBfsTail++] = 0;
+                while (topBfsHead < topBfsTail)
+                {
+                    int idx = topBfsOrder[topBfsHead++];
+                    int tIdx = nodeToTask[idx];
+                    if (tIdx >= 0)
+                    {
+                        ref SubtreeBuildResult res = ref results[tIdx];
+                        if (arena.TryReserveContiguous(res.TotalAlignedBytes, out uint baseAddr, out byte[] slab, out int slabByteOffset))
                         {
-                            ref FlatNode fn = ref sNodes[sBfs[i]];
-                            uint localByteOff = fn.AllocatedAddr;
-                            fn.AllocatedAddr = baseAddr + (localByteOff >> 2);
+                            res.BaseAddr = baseAddr;
+                            res.Slab = slab;
+                            res.SlabByteOffset = slabByteOffset;
+                            res.Contiguous = true;
+                            topNodes[idx].AllocatedAddr = baseAddr;
                         }
-
-                        // Pass B: serialize each node directly into its disjoint slice of slab.
-                        int localOff = 0;
-                        for (int i = 0; i < bfsCount; i++)
+                        else
                         {
-                            ref readonly FlatNode fn = ref sNodes[sBfs[i]];
-                            int sz = fn.SerializedSize;
-                            SerializeFlatNode(in fn, keyBuf, entries, sNodes, sEdges, slab.AsSpan(slabBase + localOff, sz));
-                            int aligned = (sz + 3) & ~3;
-                            if (aligned == 0) aligned = 4;
-                            localOff += aligned;
+                            res.Contiguous = false;
+                            FlatNode[] sNodes = res.Nodes!;
+                            int[] sBfs = res.BfsOrder!;
+                            for (int i = 0; i < res.BfsCount; i++)
+                            {
+                                ref FlatNode fn = ref sNodes[sBfs[i]];
+                                fn.AllocatedAddr = arena.Allocate(fn.SerializedSize, out _);
+                            }
+                            topNodes[idx].AllocatedAddr = sNodes[0].AllocatedAddr;
                         }
                     }
                     else
                     {
-                        for (int i = 0; i < bfsCount; i++)
-                        {
-                            ref readonly FlatNode fn = ref sNodes[sBfs[i]];
-                            SerializeFlatNode(in fn, keyBuf, entries, sNodes, sEdges, arena.GetWritableSpan(fn.AllocatedAddr, fn.SerializedSize));
-                        }
+                        ref FlatNode fn = ref topNodes[idx];
+                        fn.AllocatedAddr = arena.Allocate(fn.SerializedSize, out _);
+                        int cc = fn.ChildCount;
+                        int es = fn.EdgeStart;
+                        for (int j = 0; j < cc; j++)
+                            topBfsOrder[topBfsTail++] = topEdges[es + j].ChildNodeIdx;
                     }
-                });
+                }
 
-                return new RadixIndex(rootAddr);
+                // Serialize top-level internal nodes (typically 1-40 nodes, < 0.01 ms).
+                for (int i = 0; i < topBfsTail; i++)
+                {
+                    int idx = topBfsOrder[i];
+                    if (nodeToTask[idx] >= 0) continue;
+                    ref readonly FlatNode fn = ref topNodes[idx];
+                    SerializeFlatNode(in fn, keyBuf, entries, topNodes, topEdges, arena.GetWritableSpan(fn.AllocatedAddr, fn.SerializedSize));
+                }
+
+                // Step 5: Serialize all parallel subtrees into their disjoint slab slices in parallel!
+                if (taskCount > 0)
+                {
+                    Parallel.For(0, taskCount, tIdx =>
+                    {
+                        ref SubtreeBuildResult res = ref results[tIdx];
+                        FlatNode[] sNodes = res.Nodes!;
+                        ChildEdge[] sEdges = res.Edges!;
+                        int[] sBfs = res.BfsOrder!;
+                        int bfsCount = res.BfsCount;
+
+                        if (res.Contiguous)
+                        {
+                            uint baseAddr = res.BaseAddr;
+                            byte[] slab = res.Slab!;
+                            int slabBase = res.SlabByteOffset;
+
+                            for (int i = 0; i < bfsCount; i++)
+                            {
+                                ref FlatNode fn = ref sNodes[sBfs[i]];
+                                uint localByteOff = fn.AllocatedAddr;
+                                fn.AllocatedAddr = baseAddr + (localByteOff >> 2);
+                            }
+
+                            int localOff = 0;
+                            for (int i = 0; i < bfsCount; i++)
+                            {
+                                ref readonly FlatNode fn = ref sNodes[sBfs[i]];
+                                int sz = fn.SerializedSize;
+                                SerializeFlatNode(in fn, keyBuf, entries, sNodes, sEdges, slab.AsSpan(slabBase + localOff, sz));
+                                int aligned = (sz + 3) & ~3;
+                                if (aligned == 0) aligned = 4;
+                                localOff += aligned;
+                            }
+                        }
+                        else
+                        {
+                            for (int i = 0; i < bfsCount; i++)
+                            {
+                                ref readonly FlatNode fn = ref sNodes[sBfs[i]];
+                                SerializeFlatNode(in fn, keyBuf, entries, sNodes, sEdges, arena.GetWritableSpan(fn.AllocatedAddr, fn.SerializedSize));
+                            }
+                        }
+                    });
+                }
+
+                return new RadixIndex(topNodes[0].AllocatedAddr);
             }
             finally
             {
-                for (int bIdx = 0; bIdx < bucketCount; bIdx++)
+                if (results != null)
                 {
-                    if (results[bIdx].Nodes != null) ArrayPool<FlatNode>.Shared.Return(results[bIdx].Nodes!);
-                    if (results[bIdx].Edges != null) ArrayPool<ChildEdge>.Shared.Return(results[bIdx].Edges!);
-                    if (results[bIdx].BfsOrder != null) ArrayPool<int>.Shared.Return(results[bIdx].BfsOrder!);
+                    for (int tIdx = 0; tIdx < taskCount; tIdx++)
+                    {
+                        if (results[tIdx].Nodes != null) ArrayPool<FlatNode>.Shared.Return(results[tIdx].Nodes!);
+                        if (results[tIdx].Edges != null) ArrayPool<ChildEdge>.Shared.Return(results[tIdx].Edges!);
+                        if (results[tIdx].BfsOrder != null) ArrayPool<int>.Shared.Return(results[tIdx].BfsOrder!);
+                    }
                 }
+                ArrayPool<FlatNode>.Shared.Return(topNodes);
+                ArrayPool<ChildEdge>.Shared.Return(topEdges);
+                ArrayPool<BfsWork>.Shared.Return(topQueue);
+                ArrayPool<BfsWork>.Shared.Return(parallelTasks);
+                ArrayPool<int>.Shared.Return(topBfsOrder);
             }
         }
         finally
@@ -435,6 +493,7 @@ internal sealed class RadixIndex
         int m = rangeEnd - rangeStart;
         int maxNodes = m * 2 + 2;
         KeyEntry[] scratch = ArrayPool<KeyEntry>.Shared.Rent(m);
+        byte[] branchBytes = ArrayPool<byte>.Shared.Rent(m);
         FlatNode[] nodes = ArrayPool<FlatNode>.Shared.Rent(maxNodes);
         ChildEdge[] edges = ArrayPool<ChildEdge>.Shared.Rent(maxNodes);
         BfsWork[] stack = ArrayPool<BfsWork>.Shared.Rent(maxNodes);
@@ -445,6 +504,7 @@ internal sealed class RadixIndex
             Span<int> counts = stackalloc int[256];
             counts.Clear();
             Span<int> offsets = stackalloc int[256];
+            Span<byte> sortedBytes = stackalloc byte[16];
 
             int nodeCount = 1;
             int edgeCount = 0;
@@ -508,6 +568,7 @@ internal sealed class RadixIndex
                         }
                         else
                         {
+                            branchBytes[nonTermCount] = keyBuf[ei.KeyOffset + nextDepth];
                             scratch[nonTermCount++] = ei;
                         }
                     }
@@ -515,7 +576,7 @@ internal sealed class RadixIndex
                     if (nonTermCount == 1)
                     {
                         entries[termWrite] = scratch[0];
-                        byte b = keyBuf[scratch[0].KeyOffset + nextDepth];
+                        byte b = branchBytes[0];
                         int childIdx = nodeCount++;
                         edges[edgeCount++] = new ChildEdge(b, childIdx);
                         stack[sp++] = new BfsWork(childIdx, termWrite, termWrite + 1, nextDepth + 1);
@@ -526,27 +587,29 @@ internal sealed class RadixIndex
                         for (int i = 0; i < nonTermCount; i++)
                         {
                             KeyEntry cur = scratch[i];
-                            byte curByte = keyBuf[cur.KeyOffset + nextDepth];
+                            byte curByte = branchBytes[i];
                             int j = i - 1;
-                            while (j >= 0 && keyBuf[entries[termWrite + j].KeyOffset + nextDepth] > curByte)
+                            while (j >= 0 && sortedBytes[j] > curByte)
                             {
+                                sortedBytes[j + 1] = sortedBytes[j];
                                 entries[termWrite + j + 1] = entries[termWrite + j];
                                 j--;
                             }
+                            sortedBytes[j + 1] = curByte;
                             entries[termWrite + j + 1] = cur;
                         }
 
-                        int pos = termWrite;
-                        while (pos < end)
+                        int pos = 0;
+                        while (pos < nonTermCount)
                         {
-                            byte b = keyBuf[entries[pos].KeyOffset + nextDepth];
+                            byte b = sortedBytes[pos];
                             int runEnd = pos + 1;
-                            while (runEnd < end && keyBuf[entries[runEnd].KeyOffset + nextDepth] == b)
+                            while (runEnd < nonTermCount && sortedBytes[runEnd] == b)
                                 runEnd++;
 
                             int childIdx = nodeCount++;
                             edges[edgeCount++] = new ChildEdge(b, childIdx);
-                            stack[sp++] = new BfsWork(childIdx, pos, runEnd, nextDepth + 1);
+                            stack[sp++] = new BfsWork(childIdx, termWrite + pos, termWrite + runEnd, nextDepth + 1);
                             childCount++;
                             pos = runEnd;
                         }
@@ -571,6 +634,7 @@ internal sealed class RadixIndex
                             counts[b]++;
                             if (b < minByte) minByte = b;
                             if (b > maxByte) maxByte = b;
+                            branchBytes[nonTermCount] = (byte)b;
                             scratch[nonTermCount++] = ei;
                         }
                     }
@@ -604,9 +668,8 @@ internal sealed class RadixIndex
 
                         for (int i = 0; i < nonTermCount; i++)
                         {
-                            KeyEntry ei = scratch[i];
-                            int b = keyBuf[ei.KeyOffset + nextDepth];
-                            entries[offsets[b]++] = ei;
+                            int b = branchBytes[i];
+                            entries[offsets[b]++] = scratch[i];
                         }
                     }
                 }
@@ -649,6 +712,7 @@ internal sealed class RadixIndex
         finally
         {
             ArrayPool<KeyEntry>.Shared.Return(scratch);
+            ArrayPool<byte>.Shared.Return(branchBytes);
             ArrayPool<BfsWork>.Shared.Return(stack);
         }
     }
@@ -704,6 +768,7 @@ internal sealed class RadixIndex
             Span<int> counts = stackalloc int[256];
             counts.Clear();
             Span<int> offsets = stackalloc int[256];
+            Span<byte> sortedBytes = stackalloc byte[16];
 
             int nodeCount = 1;
             int edgeCount = 0;

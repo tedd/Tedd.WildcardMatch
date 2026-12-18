@@ -335,8 +335,8 @@ public sealed class WildcardSetBuilder
                     Exact = new PooledList<(uint, int, int)>(estPatterns),
                     Prefix = new PooledList<RadixIndex.BuildItem>(estPatterns),
                     Suffix = new PooledList<RadixIndex.BuildItem>(estPatterns),
-                    PrefixSuffix = new PooledList<(uint, int, int, int, int, int)>(0),
-                    General = new PooledList<(uint, int, int, int)>(0)
+                    PrefixSuffix = new PooledList<(uint, int, int, int, int, int)>(Math.Max(16, estPatterns >> 2)),
+                    General = new PooledList<(uint, int, int, int)>(Math.Max(16, estPatterns >> 2))
                 };
 
                 int offset = start;
@@ -812,19 +812,51 @@ public sealed class WildcardSetBuilder
                     RecordFrequencies(source.GetSpan(srcAddr, sOff, sLen), foldAscii, ref bigramFreq, ref unigramFreq);
                 }
 
-                for (int i = 0; i < totalPs; i++)
+                if (totalPs >= 2048)
                 {
-                    var (srcAddr, pOff, pLen, sOff, sLen, pid) = psArr![i];
-                    ReadOnlySpan<byte> pSpan = source.GetSpan(srcAddr, pOff, pLen);
-                    ReadOnlySpan<byte> sSpan = source.GetSpan(srcAddr, sOff, sLen);
+                    bool[] routeToPrefix = ArrayPool<bool>.Shared.Rent(totalPs);
+                    try
+                    {
+                        int[]? bf = bigramFreq;
+                        int[]? uf = unigramFreq;
+                        Parallel.For(0, totalPs, i =>
+                        {
+                            var (srcAddr, pOff, pLen, sOff, sLen, _) = psArr![i];
+                            long pScore = ScoreSelectivity(source.GetSpan(srcAddr, pOff, pLen), foldAscii, bf, uf);
+                            long sScore = ScoreSelectivity(source.GetSpan(srcAddr, sOff, sLen), foldAscii, bf, uf);
+                            routeToPrefix[i] = pScore < sScore || (pScore == sScore && pLen > sLen);
+                        });
 
-                    long pScore = ScoreSelectivity(pSpan, foldAscii, bigramFreq, unigramFreq);
-                    long sScore = ScoreSelectivity(sSpan, foldAscii, bigramFreq, unigramFreq);
+                        for (int i = 0; i < totalPs; i++)
+                        {
+                            var (srcAddr, pOff, pLen, sOff, sLen, pid) = psArr![i];
+                            if (routeToPrefix[i])
+                                prefixArr![totalPrefix++] = new RadixIndex.BuildItem(srcAddr, pOff, pLen, pid, srcAddr, sOff, sLen);
+                            else
+                                suffixArr![totalSuffix++] = new RadixIndex.BuildItem(srcAddr, sOff, sLen, pid, srcAddr, pOff, pLen);
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<bool>.Shared.Return(routeToPrefix);
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < totalPs; i++)
+                    {
+                        var (srcAddr, pOff, pLen, sOff, sLen, pid) = psArr![i];
+                        ReadOnlySpan<byte> pSpan = source.GetSpan(srcAddr, pOff, pLen);
+                        ReadOnlySpan<byte> sSpan = source.GetSpan(srcAddr, sOff, sLen);
 
-                    if (pScore < sScore || (pScore == sScore && pLen > sLen))
-                        prefixArr![totalPrefix++] = new RadixIndex.BuildItem(srcAddr, pOff, pLen, pid, srcAddr, sOff, sLen);
-                    else
-                        suffixArr![totalSuffix++] = new RadixIndex.BuildItem(srcAddr, sOff, sLen, pid, srcAddr, pOff, pLen);
+                        long pScore = ScoreSelectivity(pSpan, foldAscii, bigramFreq, unigramFreq);
+                        long sScore = ScoreSelectivity(sSpan, foldAscii, bigramFreq, unigramFreq);
+
+                        if (pScore < sScore || (pScore == sScore && pLen > sLen))
+                            prefixArr![totalPrefix++] = new RadixIndex.BuildItem(srcAddr, pOff, pLen, pid, srcAddr, sOff, sLen);
+                        else
+                            suffixArr![totalSuffix++] = new RadixIndex.BuildItem(srcAddr, sOff, sLen, pid, srcAddr, pOff, pLen);
+                    }
                 }
             }
 
@@ -850,7 +882,7 @@ public sealed class WildcardSetBuilder
 
             long estArena = exactBytes + totalExact * 4L
                 + generalBytes + totalGen * 4L
-                + (prefixBytes + suffixBytes) * 2L + (totalPrefix + totalSuffix) * 24L
+                + (prefixBytes + suffixBytes) + (totalPrefix + totalSuffix) * 28L
                 + 4096L;
             int initialArenaCap = estArena >= (1L << SlabArena.DefaultSlabByteShift)
                 ? (1 << SlabArena.DefaultSlabByteShift)
