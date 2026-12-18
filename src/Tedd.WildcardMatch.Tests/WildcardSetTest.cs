@@ -824,7 +824,7 @@ public class WildcardSetTest
 
         WildcardSet set = WildcardSet.Create(["foo*"], WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant);
         Assert.Throws<ArgumentException>(() => set.TryMatchBatch(["foo", "bar"], new int[1]));
-        Assert.Throws<ArgumentException>(() => set.TryMatchBatch([Utf8("foo"), Utf8("bar")], new int[1]));
+        Assert.Throws<ArgumentException>(() => set.TryMatchBatch(new byte[][] { Utf8("foo"), Utf8("bar") }, new int[1]));
         Assert.Throws<ArgumentException>(() => set.TryMatchBatch(new ReadOnlyMemory<byte>[] { Utf8("foo"), Utf8("bar") }, new int[1]));
         Assert.Throws<ArgumentNullException>(() => set.TryMatchBatch(new string[] { "foo", null! }, new int[2]));
         Assert.Throws<ArgumentNullException>(() => set.TryMatchBatch(new byte[][] { Utf8("foo"), null! }, new int[2]));
