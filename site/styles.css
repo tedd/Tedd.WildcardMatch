@@ -117,9 +117,9 @@ h1 em { color: var(--aqua); font-style: normal; }
 .api-table tbody th code { white-space: nowrap; }
 .api-table tbody th span { display: block; margin-top: .25rem; color: var(--muted); font: 400 .77rem var(--body); }
 .api-table tbody td { width: 25%; color: #536970; line-height: 1.5; }
-.api-detail-grid { max-width: 1450px; display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 1px; margin: 1.2rem auto 0; background: var(--line); border: 1px solid var(--line); }
+.api-detail-grid { max-width: 1450px; display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 1px; margin: 1.2rem auto 0; background: var(--line); border: 1px solid var(--line); }
 .api-detail { padding: clamp(1.4rem,2.5vw,2.2rem); background: var(--soft); }
-.api-detail:nth-child(2) { background: #fff; }
+.api-detail:nth-child(even) { background: #fff; }
 .api-detail h3 { margin: 1.5rem 0 .7rem; font: 600 clamp(1rem,1.4vw,1.3rem) var(--display); }
 .api-detail h3 code { overflow-wrap: anywhere; }
 .api-detail p { margin: 0; color: var(--muted); font-size: .86rem; }
@@ -246,6 +246,9 @@ footer div { display: flex; flex-wrap: wrap; gap: .7rem 1.5rem; }
   .hero { grid-template-columns: minmax(0,1fr); min-height: auto; }
   .index-figure { justify-self: center; width: min(800px,100%); }
   .hero-copy { max-width: 850px; }
+}
+@media (max-width: 1100px) {
+  .api-detail-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }
 @media (max-width: 850px) {
   nav { gap: 1rem; }

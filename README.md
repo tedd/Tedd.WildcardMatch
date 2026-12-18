@@ -1,6 +1,6 @@
 # Tedd.WildcardMatch
 
-Wildcard string matching for .NET Standard 2.1, .NET 10, and .NET 11. Patterns use `*` for zero or more characters and `?` for one UTF-16 code unit. Other characters are literal.
+High-performance wildcard matching for .NET Standard 2.1, .NET 10, and .NET 11 across `string`, `ReadOnlySpan<char>`, and `ReadOnlySpan<byte>` (UTF-8, ASCII, UTF-16), plus batch-compiled multi-pattern `WildcardSet` / `WildcardSet<TValue>` for matching one input against thousands to millions of patterns. Patterns use `*` for zero or more characters and `?` for one character. Other characters are literal.
 
 [NuGet](https://www.nuget.org/packages/Tedd.WildcardMatch) · [Website](https://tedd.no/Tedd.WildcardMatch/) · [Comparative benchmarks](src/Tedd.WildcardMatch.Benchmark/README.md)
 
@@ -83,6 +83,67 @@ Static span calls borrow both slices; reusable matchers borrow the input for eac
 
 Constructors accept span patterns and copy them once into owned strings. Subsequent changes to the source buffer do not change the matcher. A timeout creates strings for the exception's input and pattern diagnostics. On .NET 11, numeric `IgnorePatternWhitespace` options with vertical tabs require normalization scratch: bounded stack storage for small patterns and pooled storage for larger ones.
 
+## Multi-pattern matching (`WildcardSet`)
+
+`WildcardMatch` is optimized for **one pattern × many inputs**. When you need the opposite — **one input checked against thousands or millions of wildcards** (such as DNS blacklists, URL/path filters, or routing tables) — use `WildcardSet` or `WildcardSet<TValue>`.
+
+`WildcardSet` compiles patterns once into an immutable, thread-safe, zero-GC chunked `byte[]` arena (`SlabArena`) partitioned by pattern shape:
+- **Exact literals** (`ads.example.com`) → SwissTable-style open-addressed hash index (`Vector128` 16-wide probing on .NET 10+).
+- **Suffix wildcards** (`*.evil.com`) → reversed compressed Adaptive Radix Tree (`Node0`/`Node4`/`Node16`/`Node48`/`Node256`) packed in BFS order; lookups scan the input backwards with zero allocation.
+- **Prefix wildcards** (`https://bad.site/*`) → forward compressed Adaptive Radix Tree.
+- **Prefix+suffix & general wildcards** (`https://*.evil.com`, `*track*pixel*`, `host-???.net`) → compile-time n-gram frequency analysis routes `prefix*suffix` to the statistically rarer radix side and indexes general patterns by their rarest literal anchor.
+
+### Streaming UTF-8 ingestion (no `List<string>` needed)
+
+Use `WildcardSetBuilder` to feed patterns in multiple rounds — including chunked `\n` / `\r\n` / `\0`-delimited UTF-8 byte buffers — without allocating per-pattern strings, then call `Compile()`:
+
+```csharp
+using System;
+using Tedd;
+
+var builder = new WildcardSetBuilder(WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant);
+
+// Feed delimited UTF-8 buffers in as many rounds as needed (e.g. streaming a 250 MB blocklist file)
+ReadOnlySpan<byte> chunk1 = "exact.malware.net\n*.ads.tracker.com\r\n"u8;
+builder.AddDelimited(chunk1, delimiter: (byte)'\n', out int bytesConsumed);
+
+// Or add individual string / char-span / UTF-8-span patterns
+builder.Add("https://bad.example/*");
+builder.Add("*tracking*pixel*"u8);
+
+// Explicit compile call runs statistical analysis and packs all indexes into byte[] slabs
+WildcardSet set = builder.Compile();
+
+bool blocked = set.IsMatch("cdn.ADS.tracker.com"u8);          // true (UTF-8, zero-alloc)
+bool found = set.TryMatch("exact.malware.net", out int id);   // true, id = 0 (fast unordered early exit)
+
+Span<int> matches = stackalloc int[16];
+int totalMatches = set.MatchAll("cdn.ads.tracker.com"u8, matches); // zero-alloc multi-match
+```
+
+For small or in-memory lists, convenience factories are available:
+
+```csharp
+WildcardSet fromStrings = WildcardSet.Create(new[] { "*.evil.com", "ads.*", "*tracker*" });
+WildcardSet fromUtf8 = WildcardSet.CreateDelimited("a.com\0*.b.com\0"u8, delimiter: (byte)'\0');
+```
+
+### Associating values (`WildcardSet<TValue>`)
+
+Attach a payload (rule action, category, handler, etc.) to each pattern using `WildcardSetBuilder<TValue>` or `WildcardSet.Create<TValue>`:
+
+```csharp
+var builder = new WildcardSetBuilder<string>(WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant);
+builder.Add("*.ads.example.com", "block-ad");
+builder.Add("https://api.example.com/*", "allow-api");
+
+WildcardSet<string> rules = builder.Compile();
+if (rules.TryMatch("cdn.ads.example.com"u8, out string? action))
+{
+    Console.WriteLine(action); // block-ad
+}
+```
+
 ## Matching behavior
 
 The direct engine interprets the wildcard pattern itself. The Regex engine escapes literal characters, translates `*` to `.*` and `?` to `.`, and applies `^` / `$` anchors. Both engines use the same matching semantics. Use stars at both ends for substring matching. Backslashes are literal, and `?` consumes one UTF-16 code unit, including an isolated surrogate.
@@ -120,6 +181,8 @@ In v2.4.0 (measured on .NET 10.0.16, AMD Ryzen 9 5950X, BenchmarkDotNet 0.15.8, 
 | Long text (>1,000 chars) | `*alpha*beta??*omega*` | **241.63 ns** | 299.13 ns | 9,745.37 ns | 381.31 ns | 16,604.89 ns |
 
 v2.5.0 adds direct `ReadOnlySpan<byte>` / `Span<byte>` overloads and constructors to `WildcardMatch` and `WildcardMatchExtensions` with `WildcardEncoding` (`Utf8` default, `Ascii`, `Utf16` / `Unicode`, and `Utf16BigEndian`), backed by lazily compiled SIMD/SWAR byte plans (`FixedBytePattern`, `ShortBytePattern`, `CompiledByteSegments`), zero-copy UTF-16LE casting, and zero-allocation UTF-8 rune matching.
+
+`WildcardSet` / `WildcardSet<TValue>` adds batch-compiled multi-pattern matching for matching one input against thousands to millions of patterns using a chunked `byte[]` `SlabArena` (4-byte-aligned 32-bit addresses up to 16 GiB), SwissTable exact hashing, BFS-packed forward/reversed Adaptive Radix Trees, and statistical rarest-anchor prefiltering — with full `WildcardMatch` semantics parity across `string`, `ReadOnlySpan<char>`, and UTF-8 `ReadOnlySpan<byte>`.
 
 v2.4.0 also adds borrow-free 64-bit/32-bit SWAR matching for short fixed patterns (1–7 chars), AVX2 `Vector256` dual-anchor and static fixed-pattern matching, direct 128-entry ASCII lookup tables in `ShortPattern`, zero-allocation `stackalloc`/`ArrayPool` translation in `WildcardRegex`, and vectorized/zero-overhead ASCII `IgnoreCase` fast paths across literal, fixed, short, segment, and static matchers (up to 37.8× faster on ASCII case-insensitive wildcard workloads in DotNetLab steady-state measurements).
 

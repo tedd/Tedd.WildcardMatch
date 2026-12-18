@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f7faf9">
-  <meta name="description" content="High-performance wildcard matching for .NET strings and spans. Compare matching throughput across literal, question-mark, multi-star and long-text workloads.">
+  <meta name="description" content="High-performance wildcard matching for .NET strings, character spans, UTF-8/byte spans, and batch-compiled multi-pattern WildcardSet (up to millions of patterns).">
   <meta property="og:title" content="Tedd.WildcardMatch — wildcard matching for .NET">
-  <meta property="og:description" content="Wildcard matching for strings and spans, with measured throughput comparisons across short and long inputs.">
+  <meta property="og:description" content="Wildcard matching for strings, char spans, UTF-8 byte spans, and multi-pattern WildcardSet with measured throughput comparisons.">
   <meta property="og:type" content="website">
   <title>Tedd.WildcardMatch — wildcard matching for .NET</title>
   <link rel="icon" href="assets/wildcard-icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css?v=2.4.0">
-  <script src="app.js?v=2.4.0" defer></script>
+  <link rel="stylesheet" href="styles.css?v=2.6.0">
+  <script src="app.js?v=2.6.0" defer></script>
   <noscript><style>.panel-tabs,.panel-graph{display:none}[data-tab-panel="table"]{display:block!important}</style></noscript>
   <link rel="stylesheet" href="https://tedd.no/shared/project.css">
   <script src="https://tedd.no/shared/project.js"></script>
@@ -28,7 +28,7 @@
       <div class="hero-copy">
         <p class="eyebrow"><span></span> Pattern matching for .NET</p>
         <h1>Highly optimized.<br><em>Fast wildcard matching.</em></h1>
-        <p class="lede">Match strings and character spans with <code>*</code> and <code>?</code>. Choose direct <code>WildcardMatch (C#)</code> execution or the <code>WildcardMatch (C#)Regex</code> string engine, with reusable matchers, case options, and explicit timeouts.</p>
+        <p class="lede">Match strings, character spans, and UTF-8 / ASCII / UTF-16 byte spans with <code>*</code> and <code>?</code>. Use <code>WildcardMatch</code> for one pattern against many inputs, or batch-compiled <code>WildcardSet</code> / <code>WildcardSet&lt;TValue&gt;</code> for one input against millions of patterns.</p>
         <p class="hero-evidence"><strong>1.59× the throughput of the next-fastest tested library</strong> for the reusable direct matcher in our question-mark benchmark. <a href="#benchmarks">Compare the measured workloads</a>.</p>
         <div class="hero-badges">
           <a href="https://www.nuget.org/packages/Tedd.WildcardMatch"><img src="https://img.shields.io/nuget/v/Tedd.WildcardMatch?logo=nuget&amp;label=NuGet" alt="NuGet package version" height="20"></a>
@@ -55,9 +55,9 @@
       </figure>
     </section>
     <section class="fact-strip" aria-label="Library characteristics">
-      <p><strong>Two wildcard tokens</strong><span>Star for a sequence, question mark for one character</span></p>
-      <p><strong>Reusable patterns</strong><span>Retain a pattern and match multiple strings</span></p>
-      <p><strong>Regex controls</strong><span>Case, culture, direction, and line handling</span></p>
+      <p><strong>Strings, chars &amp; bytes</strong><span>Zero-alloc <code>ReadOnlySpan&lt;char&gt;</code> and UTF-8 / ASCII / UTF-16 byte spans</span></p>
+      <p><strong>Reusable patterns</strong><span>Compile once in <code>WildcardMatch</code> for 1 pattern × many inputs</span></p>
+      <p><strong>Multi-pattern sets</strong><span><code>WildcardSet</code> packs millions of rules into a zero-GC <code>byte[]</code> arena</span></p>
       <p><strong>Portable package</strong><span>.NET Standard 2.1 with native .NET 10 and 11 targets</span></p>
     </section>
     <section class="section-shell algorithms-section" id="patterns">
@@ -72,14 +72,15 @@
     <section class="section-shell model-section" id="model">
       <div class="section-intro"><div><p class="eyebrow">Choose an API</p><h2>The right lifetime<br>for your pattern.</h2></div><p>Use the same wildcard syntax through extension methods, static calls, or an instance. Direct calls avoid Regex translation; instances retain pattern classification and case behavior.</p></div>
       <div class="api-detail-grid">
-        <article class="api-detail"><span class="step">01 / Convenient</span><h3>Extension or static call</h3><p><code>text.IsWildcardMatch(pattern)</code> and <code>WildcardMatch (C#).IsMatch(text, pattern)</code> match directly without Regex translation or per-match buffers.</p></article>
-        <article class="api-detail"><span class="step">02 / Repeated matches</span><h3>Reusable instance</h3><p><code>new WildcardMatch(pattern)</code> retains its pattern and case behavior. Inspect <code>WildcardRegex</code> for a lazily generated equivalent expression.</p></article>
-        <article class="api-detail"><span class="step">03 / Regex execution</span><h3>Compiled Regex instance</h3><p><code>new WildcardMatchRegex(pattern, WildcardOptions.Compiled)</code> compiles Regex execution. The direct engine accepts this flag without additional compilation.</p></article>
+        <article class="api-detail"><span class="step">01 / Convenient</span><h3>Extension or static call</h3><p><code>text.IsWildcardMatch(pattern)</code> and <code>WildcardMatch.IsMatch(text, pattern)</code> match strings, char spans, and UTF-8/byte spans directly without Regex translation.</p></article>
+        <article class="api-detail"><span class="step">02 / 1 pattern × many inputs</span><h3>Reusable <code>WildcardMatch</code></h3><p><code>new WildcardMatch(pattern)</code> compiles SIMD/SWAR plans once and reuses them across strings, char spans, and byte spans. <code>WildcardRegex</code> generates the equivalent Regex lazily.</p></article>
+        <article class="api-detail"><span class="step">03 / Many patterns × 1 input</span><h3>Batch-compiled <code>WildcardSet</code></h3><p>Stream up to millions of UTF-8 or string patterns into <code>WildcardSetBuilder</code> and <code>Compile()</code> into a zero-GC <code>byte[]</code> slab arena with SwissTable hashing, forward/reversed ART radix trees, and rarest-anchor prefiltering.</p></article>
+        <article class="api-detail"><span class="step">04 / Regex execution</span><h3>Compiled Regex instance</h3><p><code>new WildcardMatchRegex(pattern, WildcardOptions.Compiled)</code> compiles Regex execution. The direct engine accepts this flag without additional compilation.</p></article>
       </div>
       <p class="model-note">Options: <code>IgnoreCase</code>, <code>CultureInvariant</code>, <code>Singleline</code>, <code>Compiled</code>, and <code>RightToLeft</code>. Combine flags with <code>|</code>.</p>
     </section>
     <section class="section-shell examples-section" id="examples">
-      <div class="section-intro"><div><p class="eyebrow">Start matching</p><h2>Install. Match.<br>Reuse.</h2></div><p>Match strings and character spans. The package targets .NET Standard 2.1, .NET 10, and .NET 11. .NET 8 and 9 use its Standard assembly. .NET Framework is not supported. These examples use the <code>Tedd</code> namespace.</p></div>
+      <div class="section-intro"><div><p class="eyebrow">Start matching</p><h2>Install. Match.<br>Reuse.</h2></div><p>Match strings, character spans, UTF-8/byte spans, and large multi-pattern sets. The package targets .NET Standard 2.1, .NET 10, and .NET 11. .NET 8 and 9 use its Standard assembly. .NET Framework is not supported. These examples use the <code>Tedd</code> namespace.</p></div>
       <div class="install-command"><code id="install">dotnet add package Tedd.WildcardMatch</code><button type="button" data-copy-target="install">Copy</button></div>
       <div class="example-grid">
         <div class="code-window"><div class="window-bar"><span></span><span></span><span></span><b>Convenience API</b><button type="button" data-copy-target="example-static">Copy</button></div><pre><code id="example-static">using Tedd;
@@ -107,18 +108,35 @@ bool second = matcher.IsMatch("report-summary.txt");
 
 // Generated regex: ^report-.*\.txt$
 Console.WriteLine(matcher.WildcardRegex);</code></pre></div>
-        <div class="code-window span-example"><div class="window-bar"><span></span><span></span><span></span><b>Borrow string, array, or stack-buffer slices</b><button type="button" data-copy-target="example-spans">Copy</button></div><pre><code id="example-spans">using System;
+        <div class="code-window"><div class="window-bar"><span></span><span></span><span></span><b>Char &amp; UTF-8 / byte spans (zero allocation)</b><button type="button" data-copy-target="example-spans">Copy</button></div><pre><code id="example-spans">using System;
 using Tedd;
 
 ReadOnlySpan&lt;char&gt; input = "[report-01.txt]".AsSpan(1, 13);
 ReadOnlySpan&lt;char&gt; pattern = "report-??.txt".AsSpan();
+bool chars = WildcardMatch.IsMatch(input, pattern);
 
-bool first = WildcardMatch.IsMatch(input, pattern);
-bool second = input.IsWildcardMatch(pattern);
-var matcher = new WildcardMatch(pattern); // Copies the pattern once.
-bool third = matcher.IsMatch(input);</code></pre></div>
+// UTF-8 byte spans (default encoding), ASCII, or UTF-16.
+ReadOnlySpan&lt;byte&gt; utf8In = "café-01.txt"u8;
+ReadOnlySpan&lt;byte&gt; utf8Pat = "caf?-??.txt"u8;
+bool utf8 = WildcardMatch.IsMatch(utf8In, utf8Pat);
+bool ascii = WildcardMatch.IsMatch(
+    "report-01.txt"u8, "report-??.txt"u8, WildcardEncoding.Ascii);</code></pre></div>
+        <div class="code-window"><div class="window-bar"><span></span><span></span><span></span><b>Multi-pattern WildcardSet (streaming UTF-8)</b><button type="button" data-copy-target="example-set">Copy</button></div><pre><code id="example-set">using System;
+using Tedd;
+
+var builder = new WildcardSetBuilder(
+    WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant);
+
+// Stream delimited UTF-8 chunks (\n, \r\n, or \0) with zero string list.
+builder.AddDelimited("exact.bad.net\n*.ads.tracker.com\r\n"u8, (byte)'\n');
+builder.Add("https://blocked.example/*");
+builder.Add("*tracking*pixel*"u8);
+
+WildcardSet set = builder.Compile(); // packs into zero-GC byte[] slabs
+bool hit = set.IsMatch("cdn.ADS.tracker.com"u8); // true
+bool found = set.TryMatch("exact.bad.net", out int patternId);</code></pre></div>
       </div>
-      <p class="model-note">Static span calls borrow both slices. Reusable matchers borrow each input and own a copy of a span pattern. Ordinary matching avoids creating strings. <code>Span&lt;char&gt;</code> also supports the extension method; <code>ReadOnlyMemory&lt;char&gt;</code> callers use <code>.Span</code>. Keep buffers stable during each call. Default spans represent empty text. Timeout diagnostics materialize their text; .NET 11 vertical-tab normalization with numeric <code>IgnorePatternWhitespace</code> options uses stack or pooled scratch storage.</p>
+      <p class="model-note">Static span calls borrow both slices without materializing strings. Reusable <code>WildcardMatch</code> instances borrow each input and own a copy of the pattern. <code>WildcardSet</code> / <code>WildcardSet&lt;TValue&gt;</code> compiles patterns into a chunked <code>byte[]</code> slab arena (4-byte-aligned 32-bit addresses up to 16 GiB) with SwissTable exact hashing, BFS-packed forward/reversed Adaptive Radix Trees, and statistical rarest-anchor prefiltering. Supports <code>IsMatch</code>, fast unordered <code>TryMatch</code>, and zero-allocation <code>MatchAll(input, Span&lt;int&gt;)</code>.</p>
       <div class="source-note"><div><strong>Bound execution for untrusted patterns.</strong><p>The default timeout is infinite. Instance constructors accept a <code>TimeSpan</code>; a timeout raises <code>RegexMatchTimeoutException</code>.</p></div><a href="https://github.com/tedd/Tedd.WildcardMatch/tree/main/src/Tedd.WildcardMatch">API source ↗</a></div>
     </section>
     <section class="section-shell benchmark-section" id="benchmarks">
