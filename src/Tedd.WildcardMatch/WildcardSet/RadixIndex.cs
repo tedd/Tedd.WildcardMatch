@@ -35,10 +35,64 @@ internal sealed class RadixIndex
     private const int VerifyEntrySize = 12;
 
     private readonly uint _rootAddress;
+    private readonly uint[]? _rootChildren;
 
-    private RadixIndex(uint rootAddress)
+    private RadixIndex(uint rootAddress, SlabArenaWriter arena)
     {
         _rootAddress = rootAddress;
+        _rootChildren = TryBuildRootTable(rootAddress, arena);
+    }
+
+    private static uint[]? TryBuildRootTable(uint rootAddress, SlabArenaWriter arena)
+    {
+        ReadOnlySpan<byte> root = arena.GetStagingSpan(rootAddress, 1);
+        byte header = root[0];
+        if ((header & (FlagHasPrefix | FlagWildcardTerminal | FlagVerifyList)) != 0)
+            return null;
+
+        byte kind = (byte)(header & KindMask);
+        if (kind == KindNode0)
+            return null;
+
+        var table = new uint[256];
+        switch (kind)
+        {
+            case KindNode4:
+            {
+                int count = arena.GetStagingSpan(rootAddress, 2)[1];
+                ReadOnlySpan<byte> node = arena.GetStagingSpan(rootAddress, 2 + count + count * 4);
+                for (int i = 0; i < count; i++)
+                    table[node[2 + i]] = BinaryPrimitives.ReadUInt32LittleEndian(node.Slice(2 + count + i * 4));
+                return table;
+            }
+            case KindNode16:
+            {
+                int count = arena.GetStagingSpan(rootAddress, 2)[1];
+                ReadOnlySpan<byte> node = arena.GetStagingSpan(rootAddress, 2 + 16 + count * 4);
+                for (int i = 0; i < count; i++)
+                    table[node[2 + i]] = BinaryPrimitives.ReadUInt32LittleEndian(node.Slice(2 + 16 + i * 4));
+                return table;
+            }
+            case KindNode48:
+            {
+                int count = arena.GetStagingSpan(rootAddress, 2)[1];
+                ReadOnlySpan<byte> node = arena.GetStagingSpan(rootAddress, 2 + 256 + count * 4);
+                for (int b = 0; b < 256; b++)
+                {
+                    byte slot = node[2 + b];
+                    if (slot != 0)
+                        table[b] = BinaryPrimitives.ReadUInt32LittleEndian(node.Slice(2 + 256 + (slot - 1) * 4));
+                }
+                return table;
+            }
+            default: // KindNode256
+            {
+                ReadOnlySpan<byte> node = arena.GetStagingSpan(rootAddress, 1 + 256 * 4);
+                for (int b = 0; b < 256; b++)
+                    table[b] = BinaryPrimitives.ReadUInt32LittleEndian(node.Slice(1 + b * 4));
+                return table;
+            }
+        }
     }
 
     internal readonly struct BuildItem
@@ -162,7 +216,7 @@ internal sealed class RadixIndex
         {
             uint emptyRoot = arena.Allocate(1, out Span<byte> emptyDst);
             emptyDst[0] = KindNode0;
-            return new RadixIndex(emptyRoot);
+            return new RadixIndex(emptyRoot, arena);
         }
 
         if (n >= ParallelThreshold && Environment.ProcessorCount > 1)
@@ -771,7 +825,7 @@ internal sealed class RadixIndex
                 });
             }
 
-            return new RadixIndex(topNodes[0].AllocatedAddr);
+            return new RadixIndex(topNodes[0].AllocatedAddr, arena);
         }
         finally
         {
@@ -1272,7 +1326,7 @@ internal sealed class RadixIndex
                 SerializeFlatNode(in node, keyBuf, entries, nodes, edges, arena.GetWritableSpan(node.AllocatedAddr, node.SerializedSize));
             }
 
-            return new RadixIndex(nodes[0].AllocatedAddr);
+            return new RadixIndex(nodes[0].AllocatedAddr, arena);
         }
         finally
         {
@@ -1606,8 +1660,227 @@ internal sealed class RadixIndex
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryMatch<TDirection, TCase, TLine>(SlabArena arena, ReadOnlySpan<byte> input, out int patternId)
+        where TDirection : struct, IDirectionPolicy
+        where TCase : struct, ICasePolicy
+        where TLine : struct, ILinePolicy
+    {
+#if NET10_0_OR_GREATER
+        byte[]? singleSlab = arena.SingleSlab;
+        if (singleSlab != null)
+            return TryMatchSingleSlab<TDirection, TCase, TLine>(arena, singleSlab, input, out patternId);
+#endif
+        return TryMatchMultiSlab<TDirection, TCase, TLine>(arena, input, out patternId);
+    }
+
+#if NET10_0_OR_GREATER
+    private bool TryMatchSingleSlab<TDirection, TCase, TLine>(SlabArena arena, byte[] singleSlab, ReadOnlySpan<byte> input, out int patternId)
+        where TDirection : struct, IDirectionPolicy
+        where TCase : struct, ICasePolicy
+        where TLine : struct, ILinePolicy
+    {
+        TDirection dir = default;
+        TCase casePolicy = default;
+        TLine linePolicy = default;
+
+        ref byte arenaBase = ref MemoryMarshal.GetArrayDataReference(singleSlab);
+        ref byte inputRef = ref MemoryMarshal.GetReference(input);
+        uint nodeAddr = _rootAddress;
+        int matched = 0;
+        int inputLen = input.Length;
+
+        uint[]? rootChildren = _rootChildren;
+        if (rootChildren != null)
+        {
+            if (inputLen == 0)
+            {
+                patternId = -1;
+                return false;
+            }
+            byte rawFirst = dir.IsReversed
+                ? Unsafe.Add(ref inputRef, (nuint)(inputLen - 1))
+                : inputRef;
+            nodeAddr = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(rootChildren), (nuint)casePolicy.Fold(rawFirst));
+            if (nodeAddr == SlabArena.NullAddress)
+            {
+                patternId = -1;
+                return false;
+            }
+            matched = 1;
+        }
+
+        while (true)
+        {
+            ref byte nodeRef = ref Unsafe.Add(ref arenaBase, (nuint)nodeAddr << 2);
+            byte header = nodeRef;
+            nuint pos = 1;
+
+            if ((header & FlagHasPrefix) != 0)
+            {
+                int prefixLen;
+                if ((header & FlagExtendedPrefixLen) == 0)
+                {
+                    prefixLen = Unsafe.Add(ref nodeRef, pos++);
+                }
+                else
+                {
+                    prefixLen = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref nodeRef, pos));
+                    pos += 2;
+                }
+
+                if (matched + prefixLen > inputLen || !MatchPrefixUnsafe<TDirection, TCase>(ref inputRef, inputLen, matched, ref Unsafe.Add(ref nodeRef, pos), prefixLen))
+                {
+                    patternId = -1;
+                    return false;
+                }
+
+                matched += prefixLen;
+                pos += (nuint)prefixLen;
+            }
+
+            if ((header & FlagWildcardTerminal) != 0)
+            {
+                int firstPid;
+                if ((header & FlagMultipleWildcardIds) == 0)
+                {
+                    firstPid = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref nodeRef, pos));
+                    pos += 4;
+                }
+                else
+                {
+                    int wCount = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref nodeRef, pos));
+                    firstPid = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref nodeRef, pos + 2));
+                    pos += (nuint)(2 + 4 * wCount);
+                }
+
+                if (linePolicy.Singleline || !RemainingContainsLf<TDirection>(input, matched))
+                {
+                    patternId = firstPid;
+                    return true;
+                }
+            }
+
+            if ((header & FlagVerifyList) != 0)
+            {
+                int vCount = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref nodeRef, pos));
+                pos += 2;
+                for (int i = 0; i < vCount; i++)
+                {
+                    int pid = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref nodeRef, pos));
+                    uint otherAddr = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nodeRef, pos + 4));
+                    int otherLen = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref nodeRef, pos + 8));
+                    pos += VerifyEntrySize;
+
+                    if (VerifyOppositeEnd<TDirection, TCase, TLine>(arena, input, matched, otherAddr, otherLen))
+                    {
+                        patternId = pid;
+                        return true;
+                    }
+                }
+            }
+
+            if (matched == inputLen)
+            {
+                patternId = -1;
+                return false;
+            }
+
+            byte rawNext = dir.IsReversed
+                ? Unsafe.Add(ref inputRef, (nuint)(inputLen - 1 - matched))
+                : Unsafe.Add(ref inputRef, (nuint)matched);
+            byte nextKey = casePolicy.Fold(rawNext);
+
+            uint childAddr = FindChildUnsafe(ref nodeRef, pos, (byte)(header & KindMask), nextKey);
+            if (childAddr == SlabArena.NullAddress)
+            {
+                patternId = -1;
+                return false;
+            }
+
+            matched++;
+            nodeAddr = childAddr;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool MatchPrefixUnsafe<TDirection, TCase>(ref byte inputRef, int inputLen, int matched, ref byte prefixRef, int prefixLen)
+        where TDirection : struct, IDirectionPolicy
+        where TCase : struct, ICasePolicy
+    {
+        TDirection dir = default;
+        TCase casePolicy = default;
+        if (dir.IsReversed)
+        {
+            int endIdx = inputLen - 1 - matched;
+            for (int i = 0; i < prefixLen; i++)
+            {
+                if (casePolicy.Fold(Unsafe.Add(ref inputRef, (nuint)(endIdx - i))) != Unsafe.Add(ref prefixRef, (nuint)i))
+                    return false;
+            }
+            return true;
+        }
+        else if (typeof(TCase) == typeof(OrdinalCasePolicy))
+        {
+            return MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref inputRef, (nuint)matched), prefixLen)
+                .SequenceEqual(MemoryMarshal.CreateReadOnlySpan(ref prefixRef, prefixLen));
+        }
+        else
+        {
+            for (int i = 0; i < prefixLen; i++)
+            {
+                if (casePolicy.Fold(Unsafe.Add(ref inputRef, (nuint)(matched + i))) != Unsafe.Add(ref prefixRef, (nuint)i))
+                    return false;
+            }
+            return true;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint FindChildUnsafe(ref byte nodeRef, nuint pos, byte kind, byte key)
+    {
+        switch (kind)
+        {
+            case KindNode0:
+                return SlabArena.NullAddress;
+
+            case KindNode4:
+            {
+                nuint count = Unsafe.Add(ref nodeRef, pos);
+                nuint keysStart = pos + 1;
+                for (nuint i = 0; i < count; i++)
+                {
+                    if (Unsafe.Add(ref nodeRef, keysStart + i) == key)
+                        return Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nodeRef, keysStart + count + (i << 2)));
+                }
+                return SlabArena.NullAddress;
+            }
+
+            case KindNode16:
+            {
+                int count = Unsafe.Add(ref nodeRef, pos);
+                nuint keysStart = pos + 1;
+                Vector128<byte> vKeys = Vector128.LoadUnsafe(ref Unsafe.Add(ref nodeRef, keysStart));
+                uint mask = Vector128.Equals(vKeys, Vector128.Create(key)).ExtractMostSignificantBits();
+                mask &= (1u << count) - 1u;
+                if (mask == 0) return SlabArena.NullAddress;
+                nuint idx = (nuint)BitOperations.TrailingZeroCount(mask);
+                return Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nodeRef, keysStart + 16 + (idx << 2)));
+            }
+
+            case KindNode48:
+            {
+                byte slot = Unsafe.Add(ref nodeRef, pos + 1 + key);
+                if (slot == 0) return SlabArena.NullAddress;
+                return Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nodeRef, pos + 1 + 256 + ((nuint)(slot - 1) << 2)));
+            }
+
+            default: // KindNode256
+                return Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref nodeRef, pos + ((nuint)key << 2)));
+        }
+    }
+#endif
+
+    private bool TryMatchMultiSlab<TDirection, TCase, TLine>(SlabArena arena, ReadOnlySpan<byte> input, out int patternId)
         where TDirection : struct, IDirectionPolicy
         where TCase : struct, ICasePolicy
         where TLine : struct, ILinePolicy

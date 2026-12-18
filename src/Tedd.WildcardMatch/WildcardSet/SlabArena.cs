@@ -16,12 +16,14 @@ internal sealed class SlabArena
     internal const int DefaultSlabByteShift = 24;
 
     private readonly byte[][] _slabs;
+    internal readonly byte[]? SingleSlab;
     private readonly int _wordShift;
     private readonly uint _wordMask;
 
     internal SlabArena(byte[][] slabs, int slabByteShift)
     {
         _slabs = slabs;
+        SingleSlab = slabs.Length == 1 ? slabs[0] : null;
         _wordShift = slabByteShift - 2;
         _wordMask = (1u << _wordShift) - 1u;
     }
@@ -31,6 +33,9 @@ internal sealed class SlabArena
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal ReadOnlySpan<byte> GetSpan(uint address, int length)
     {
+        byte[]? single = SingleSlab;
+        if (single != null)
+            return new ReadOnlySpan<byte>(single, (int)(address << 2), length);
         int slabIndex = (int)(address >> _wordShift);
         int byteOffset = (int)((address & _wordMask) << 2);
         return new ReadOnlySpan<byte>(_slabs[slabIndex], byteOffset, length);
@@ -39,6 +44,12 @@ internal sealed class SlabArena
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal ReadOnlySpan<byte> GetTailSpan(uint address)
     {
+        byte[]? single = SingleSlab;
+        if (single != null)
+        {
+            int offset = (int)(address << 2);
+            return new ReadOnlySpan<byte>(single, offset, single.Length - offset);
+        }
         int slabIndex = (int)(address >> _wordShift);
         int byteOffset = (int)((address & _wordMask) << 2);
         byte[] slab = _slabs[slabIndex];

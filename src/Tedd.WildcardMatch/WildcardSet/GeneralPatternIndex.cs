@@ -174,7 +174,7 @@ internal sealed class GeneralPatternIndex
                 if (quadFreqLen > 0)
                 {
                     Span<ushort> qfSpan = rentedQuadFreq.AsSpan(0, quadFreqLen);
-                    int stride = itemCount > 4096 ? (itemCount >> 12) : 1;
+                    int stride = itemCount > 4096 ? ((itemCount >> 12) | 1) : 1;
                     for (int i = 0; i < itemCount; i += stride)
                     {
                         ReadOnlySpan<byte> raw = source.GetSpan(items[i].SrcAddr, 0, items[i].Length);
