@@ -920,4 +920,138 @@ public class WildcardSetTest
         Assert.Equal(1, allCount);
         Assert.Equal(14999, all[0]);
     }
+
+#if NET10_0_OR_GREATER
+    private ref struct SpanCollectingVisitor : IWildcardMatchVisitor
+    {
+        private readonly Span<int> _dest;
+        public int Count;
+        private readonly int _limit;
+
+        public SpanCollectingVisitor(Span<int> dest, int limit = int.MaxValue)
+        {
+            _dest = dest;
+            Count = 0;
+            _limit = limit;
+        }
+
+        public bool Visit(int patternId)
+        {
+            if (Count < _dest.Length)
+                _dest[Count] = patternId;
+            Count++;
+            return Count < _limit;
+        }
+    }
+
+    private ref struct ValueSumVisitor : IWildcardMatchVisitor<int>
+    {
+        public int Sum;
+        public int Count;
+        private readonly int _limit;
+
+        public ValueSumVisitor(int limit = int.MaxValue)
+        {
+            Sum = 0;
+            Count = 0;
+            _limit = limit;
+        }
+
+        public bool Visit(int patternId, int value)
+        {
+            Sum += value;
+            Count++;
+            return Count < _limit;
+        }
+    }
+
+    [Fact]
+    public void MatchAll_RefStructVisitor_AllIndexShapesAndEarlyExit()
+    {
+        string[] patterns =
+        [
+            "sub.example.com",
+            "*.example.com",
+            "sub.*",
+            "sub.*.com",
+            "*example*"
+        ];
+        WildcardSet set = WildcardSet.Create(patterns, WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant);
+
+        Span<int> buf = stackalloc int[16];
+        var visitor = new SpanCollectingVisitor(buf);
+        set.MatchAll("SUB.EXAMPLE.COM"u8, ref visitor);
+        Assert.Equal(5, visitor.Count);
+        int[] actualUtf8 = buf.Slice(0, visitor.Count).ToArray();
+        Array.Sort(actualUtf8);
+        Assert.Equal([0, 1, 2, 3, 4], actualUtf8);
+
+        var charVisitor = new SpanCollectingVisitor(buf);
+        set.MatchAll("SUB.EXAMPLE.COM".AsSpan(), ref charVisitor);
+        Assert.Equal(5, charVisitor.Count);
+
+        // Early exit (top-2)
+        var top2 = new SpanCollectingVisitor(buf, limit: 2);
+        set.MatchAll("SUB.EXAMPLE.COM"u8, ref top2);
+        Assert.Equal(2, top2.Count);
+
+        // Generic WildcardSet<TValue> ref struct visitor
+        var valued = WildcardSet.Create(
+        [
+            new KeyValuePair<string, int>("sub.example.com", 10),
+            new KeyValuePair<string, int>("*.example.com", 20),
+            new KeyValuePair<string, int>("sub.*", 30),
+        ], WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant);
+
+        var valVisitor = new ValueSumVisitor(int.MaxValue);
+        valued.MatchAll("sub.example.com"u8, ref valVisitor);
+        Assert.Equal(3, valVisitor.Count);
+        Assert.Equal(60, valVisitor.Sum);
+
+        var valEarly = new ValueSumVisitor(limit: 1);
+        valued.MatchAll("sub.example.com", ref valEarly);
+        Assert.Equal(1, valEarly.Count);
+    }
+
+    [Fact]
+    public void EnumerateMatches_RefStructEnumerator_InlineAndPooledOverflow()
+    {
+        // 40 patterns that all match "target.example.com" -> exercises both inline (<=16) and pooled (>16) paths
+        var patterns = new string[40];
+        for (int i = 0; i < 40; i++)
+            patterns[i] = i < 20 ? "target.example.com" : "*.example.com";
+
+        WildcardSet set = WildcardSet.Create(patterns, WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant);
+
+        // 0 matches
+        int zeroCount = 0;
+        foreach (int _ in set.EnumerateMatches("nope.other.org"u8))
+            zeroCount++;
+        Assert.Equal(0, zeroCount);
+
+        // Pooled overflow (> 16 matches) via UTF-8
+        var idsUtf8 = new List<int>();
+        foreach (int id in set.EnumerateMatches("TARGET.EXAMPLE.COM"u8))
+            idsUtf8.Add(id);
+        idsUtf8.Sort();
+        Assert.Equal(40, idsUtf8.Count);
+        for (int i = 0; i < 40; i++)
+            Assert.Equal(i, idsUtf8[i]);
+
+        // Pooled overflow via UTF-16 span
+        var idsUtf16 = new List<int>();
+        foreach (int id in set.EnumerateMatches("TARGET.EXAMPLE.COM".AsSpan()))
+            idsUtf16.Add(id);
+        idsUtf16.Sort();
+        Assert.Equal(40, idsUtf16.Count);
+
+        // Inline (<= 16 matches, 0 heap allocations)
+        WildcardSet small = WildcardSet.Create(["a.com", "*.com", "a.*"], WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant);
+        var smallIds = new List<int>();
+        foreach (int id in small.EnumerateMatches("A.COM"u8))
+            smallIds.Add(id);
+        smallIds.Sort();
+        Assert.Equal([0, 1, 2], smallIds);
+    }
+#endif
 }

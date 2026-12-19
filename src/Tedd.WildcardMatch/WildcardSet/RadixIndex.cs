@@ -1984,6 +1984,105 @@ internal sealed class RadixIndex
         }
     }
 
+#if NET10_0_OR_GREATER
+    internal bool MatchAll<TDirection, TCase, TLine, TVisitor>(SlabArena arena, scoped ReadOnlySpan<byte> input, ref TVisitor visitor)
+        where TDirection : struct, IDirectionPolicy
+        where TCase : struct, ICasePolicy
+        where TLine : struct, ILinePolicy
+        where TVisitor : struct, IWildcardMatchVisitor, allows ref struct
+    {
+        TDirection dir = default;
+        TCase casePolicy = default;
+        TLine linePolicy = default;
+
+        uint nodeAddr = _rootAddress;
+        int matched = 0;
+        int inputLen = input.Length;
+
+        while (true)
+        {
+            ReadOnlySpan<byte> node = arena.GetTailSpan(nodeAddr);
+            byte header = node[0];
+            int pos = 1;
+
+            if ((header & FlagHasPrefix) != 0)
+            {
+                int prefixLen;
+                if ((header & FlagExtendedPrefixLen) == 0)
+                {
+                    prefixLen = node[pos++];
+                }
+                else
+                {
+                    prefixLen = BinaryPrimitives.ReadUInt16LittleEndian(node.Slice(pos));
+                    pos += 2;
+                }
+
+                if (matched + prefixLen > inputLen || !MatchPrefix<TDirection, TCase>(input, matched, node.Slice(pos, prefixLen)))
+                    return true;
+
+                matched += prefixLen;
+                pos += prefixLen;
+            }
+
+            if ((header & FlagWildcardTerminal) != 0)
+            {
+                bool lineOk = linePolicy.Singleline || !RemainingContainsLf<TDirection>(input, matched);
+                if ((header & FlagMultipleWildcardIds) == 0)
+                {
+                    if (lineOk && !visitor.Visit(BinaryPrimitives.ReadInt32LittleEndian(node.Slice(pos))))
+                        return false;
+                    pos += 4;
+                }
+                else
+                {
+                    int wCount = BinaryPrimitives.ReadUInt16LittleEndian(node.Slice(pos));
+                    pos += 2;
+                    if (lineOk)
+                    {
+                        for (int i = 0; i < wCount; i++)
+                            if (!visitor.Visit(BinaryPrimitives.ReadInt32LittleEndian(node.Slice(pos + i * 4))))
+                                return false;
+                    }
+                    pos += 4 * wCount;
+                }
+            }
+
+            if ((header & FlagVerifyList) != 0)
+            {
+                int vCount = BinaryPrimitives.ReadUInt16LittleEndian(node.Slice(pos));
+                pos += 2;
+                for (int i = 0; i < vCount; i++)
+                {
+                    int pid = BinaryPrimitives.ReadInt32LittleEndian(node.Slice(pos));
+                    uint otherAddr = BinaryPrimitives.ReadUInt32LittleEndian(node.Slice(pos + 4));
+                    int otherLen = BinaryPrimitives.ReadInt32LittleEndian(node.Slice(pos + 8));
+                    pos += VerifyEntrySize;
+
+                    if (VerifyOppositeEnd<TDirection, TCase, TLine>(arena, input, matched, otherAddr, otherLen) && !visitor.Visit(pid))
+                        return false;
+                }
+            }
+
+            if (matched == inputLen) return true;
+
+            byte rawNext = dir.IsReversed ? input[inputLen - 1 - matched] : input[matched];
+            byte nextKey = casePolicy.Fold(rawNext);
+
+            uint childAddr = FindChild(node, pos, (byte)(header & KindMask), nextKey);
+            if (childAddr == SlabArena.NullAddress) return true;
+
+            matched++;
+            nodeAddr = childAddr;
+        }
+    }
+
+    internal void MatchAll<TDirection, TCase, TLine>(SlabArena arena, ReadOnlySpan<byte> input, ref SpanMatchCollector collector)
+        where TDirection : struct, IDirectionPolicy
+        where TCase : struct, ICasePolicy
+        where TLine : struct, ILinePolicy =>
+        MatchAll<TDirection, TCase, TLine, SpanMatchCollector>(arena, input, ref collector);
+#else
     internal void MatchAll<TDirection, TCase, TLine>(SlabArena arena, ReadOnlySpan<byte> input, ref SpanMatchCollector collector)
         where TDirection : struct, IDirectionPolicy
         where TCase : struct, ICasePolicy
@@ -2072,6 +2171,7 @@ internal sealed class RadixIndex
             nodeAddr = childAddr;
         }
     }
+#endif
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool MatchPrefix<TDirection, TCase>(ReadOnlySpan<byte> input, int matched, ReadOnlySpan<byte> prefix)

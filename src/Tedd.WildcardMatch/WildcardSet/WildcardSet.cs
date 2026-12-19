@@ -1599,11 +1599,23 @@ public sealed unsafe class WildcardSet
     /// <paramref name="destination"/>.Length IDs without allocating.
     /// Returns the total number of matches found (which may exceed <paramref name="destination"/>.Length).
     /// </summary>
+#if NET10_0_OR_GREATER
+    [SkipLocalsInit]
+#endif
     public int MatchAll(ReadOnlySpan<char> input, Span<int> destination)
     {
         if (_count == 0) return 0;
         if (input.IsEmpty)
             return MatchAll(ReadOnlySpan<byte>.Empty, destination);
+
+#if NET10_0_OR_GREATER
+        if (input.Length <= 256)
+        {
+            Span<byte> asciiBuf = stackalloc byte[256];
+            if (Ascii.FromUtf16(input, asciiBuf, out int asciiWritten) == OperationStatus.Done)
+                return MatchAll(asciiBuf.Slice(0, asciiWritten), destination);
+        }
+#endif
 
         int maxBytes = Encoding.UTF8.GetMaxByteCount(input.Length);
         byte[]? rented = null;
@@ -1620,6 +1632,198 @@ public sealed unsafe class WildcardSet
             if (rented != null) ArrayPool<byte>.Shared.Return(rented);
         }
     }
+
+#if NET10_0_OR_GREATER
+    /// <summary>
+    /// Invokes <paramref name="visitor"/> for every matching pattern ID for UTF-8 <paramref name="utf8Input"/>
+    /// with zero heap allocation and zero intermediate buffer. Supports <see langword="ref struct"/> visitors
+    /// and early exit when <see cref="IWildcardMatchVisitor.Visit(int)"/> returns <see langword="false"/>.
+    /// </summary>
+    public void MatchAll<TVisitor>(scoped ReadOnlySpan<byte> utf8Input, ref TVisitor visitor)
+        where TVisitor : struct, IWildcardMatchVisitor, allows ref struct
+    {
+        if (_count == 0) return;
+
+        if (!_singleline && !_anyContainsLf)
+        {
+            ReadOnlySpan<byte> window = utf8Input.Length > 0 && utf8Input[utf8Input.Length - 1] == (byte)'\n'
+                ? utf8Input.Slice(0, utf8Input.Length - 1)
+                : utf8Input;
+
+            if (_exactOnly)
+            {
+                if (_asciiIgnoreCase)
+                    _exact!.MatchAll<AsciiIgnoreCasePolicy, TVisitor>(_arena!, window, ref visitor);
+                else
+                    _exact!.MatchAll<OrdinalCasePolicy, TVisitor>(_arena!, window, ref visitor);
+                return;
+            }
+
+            if (_asciiIgnoreCase)
+            {
+                if (!MatchAllCoreVisitor<AsciiIgnoreCasePolicy, DefaultLinePolicy, TVisitor>(window, ref visitor))
+                    return;
+                if (_general != null)
+                    _general.MatchAll<AsciiIgnoreCasePolicy, TVisitor>(_arena!, utf8Input, ref visitor);
+            }
+            else
+            {
+                if (!MatchAllCoreVisitor<OrdinalCasePolicy, DefaultLinePolicy, TVisitor>(window, ref visitor))
+                    return;
+                if (_general != null)
+                    _general.MatchAll<OrdinalCasePolicy, TVisitor>(_arena!, utf8Input, ref visitor);
+            }
+            return;
+        }
+
+        MatchAllSinglelineOrLfVisitor(utf8Input, ref visitor);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void MatchAllSinglelineOrLfVisitor<TVisitor>(scoped ReadOnlySpan<byte> utf8Input, ref TVisitor visitor)
+        where TVisitor : struct, IWildcardMatchVisitor, allows ref struct
+    {
+        if (utf8Input.Length > 0 && utf8Input[utf8Input.Length - 1] == (byte)'\n')
+        {
+            var seen = new HashSet<int>();
+            var temp = new List<int>();
+            CollectWindow(utf8Input, seen, temp);
+            CollectWindow(utf8Input.Slice(0, utf8Input.Length - 1), seen, temp);
+            if (_general != null)
+                CollectGeneral(utf8Input, seen, temp);
+            for (int i = 0; i < temp.Count; i++)
+                if (!visitor.Visit(temp[i])) return;
+            return;
+        }
+
+        if (_asciiIgnoreCase)
+        {
+            if (_singleline)
+            {
+                if (!MatchAllCoreVisitor<AsciiIgnoreCasePolicy, SingleLinePolicy, TVisitor>(utf8Input, ref visitor))
+                    return;
+            }
+            else
+            {
+                if (!MatchAllCoreVisitor<AsciiIgnoreCasePolicy, DefaultLinePolicy, TVisitor>(utf8Input, ref visitor))
+                    return;
+            }
+            if (_general != null)
+                _general.MatchAll<AsciiIgnoreCasePolicy, TVisitor>(_arena!, utf8Input, ref visitor);
+        }
+        else
+        {
+            if (_singleline)
+            {
+                if (!MatchAllCoreVisitor<OrdinalCasePolicy, SingleLinePolicy, TVisitor>(utf8Input, ref visitor))
+                    return;
+            }
+            else
+            {
+                if (!MatchAllCoreVisitor<OrdinalCasePolicy, DefaultLinePolicy, TVisitor>(utf8Input, ref visitor))
+                    return;
+            }
+            if (_general != null)
+                _general.MatchAll<OrdinalCasePolicy, TVisitor>(_arena!, utf8Input, ref visitor);
+        }
+    }
+
+    /// <summary>
+    /// Invokes <paramref name="visitor"/> for every matching pattern ID for <paramref name="input"/>
+    /// with zero heap allocation (for ASCII inputs ≤ 256 chars) and early-exit support.
+    /// </summary>
+    [SkipLocalsInit]
+    public void MatchAll<TVisitor>(scoped ReadOnlySpan<char> input, ref TVisitor visitor)
+        where TVisitor : struct, IWildcardMatchVisitor, allows ref struct
+    {
+        if (_count == 0) return;
+        if (input.IsEmpty)
+        {
+            MatchAll(ReadOnlySpan<byte>.Empty, ref visitor);
+            return;
+        }
+
+        if (input.Length <= 256)
+        {
+            Span<byte> asciiBuf = stackalloc byte[256];
+            if (Ascii.FromUtf16(input, asciiBuf, out int asciiWritten) == OperationStatus.Done)
+            {
+                MatchAll(asciiBuf.Slice(0, asciiWritten), ref visitor);
+                return;
+            }
+        }
+
+        int maxBytes = Encoding.UTF8.GetMaxByteCount(input.Length);
+        byte[]? rented = null;
+        Span<byte> buf = maxBytes <= 512
+            ? stackalloc byte[maxBytes]
+            : (rented = ArrayPool<byte>.Shared.Rent(maxBytes)).AsSpan(0, maxBytes);
+        try
+        {
+            int written = Encoding.UTF8.GetBytes(input, buf);
+            MatchAll(buf.Slice(0, written), ref visitor);
+        }
+        finally
+        {
+            if (rented != null) ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    /// <summary>
+    /// Invokes <paramref name="visitor"/> for every matching pattern ID for <paramref name="input"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void MatchAll<TVisitor>(string input, ref TVisitor visitor)
+        where TVisitor : struct, IWildcardMatchVisitor, allows ref struct
+    {
+        ThrowIfNull(input, nameof(input));
+        MatchAll(input.AsSpan(), ref visitor);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool MatchAllCoreVisitor<TCase, TLine, TVisitor>(scoped ReadOnlySpan<byte> input, ref TVisitor visitor)
+        where TCase : struct, ICasePolicy
+        where TLine : struct, ILinePolicy
+        where TVisitor : struct, IWildcardMatchVisitor, allows ref struct
+    {
+        SlabArena arena = _arena!;
+        if (_exact != null && !_exact.MatchAll<TCase, TVisitor>(arena, input, ref visitor))
+            return false;
+        if (_suffix != null && !_suffix.MatchAll<ReverseDirection, TCase, TLine, TVisitor>(arena, input, ref visitor))
+            return false;
+        if (_prefix != null && !_prefix.MatchAll<ForwardDirection, TCase, TLine, TVisitor>(arena, input, ref visitor))
+            return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Returns a zero-allocation stack-only <see cref="WildcardMatchEnumerator"/> over all matching pattern IDs
+    /// for UTF-8 <paramref name="utf8Input"/>. Use with <see langword="foreach"/> so any pooled overflow buffer
+    /// (&gt; 16 matches) is automatically returned on disposal.
+    /// </summary>
+    public WildcardMatchEnumerator EnumerateMatches(ReadOnlySpan<byte> utf8Input)
+    {
+        var enumerator = new WildcardMatchEnumerator();
+        enumerator.InitializeEmpty();
+        if (_count != 0)
+            MatchAll(utf8Input, ref enumerator);
+        return enumerator;
+    }
+
+    /// <summary>
+    /// Returns a zero-allocation stack-only <see cref="WildcardMatchEnumerator"/> over all matching pattern IDs
+    /// for <paramref name="input"/>. Use with <see langword="foreach"/> so any pooled overflow buffer
+    /// (&gt; 16 matches) is automatically returned on disposal.
+    /// </summary>
+    public WildcardMatchEnumerator EnumerateMatches(ReadOnlySpan<char> input)
+    {
+        var enumerator = new WildcardMatchEnumerator();
+        enumerator.InitializeEmpty();
+        if (_count != 0)
+            MatchAll(input, ref enumerator);
+        return enumerator;
+    }
+#endif
 
     /// <summary>
     /// Finds all matching pattern IDs for UTF-8 <paramref name="utf8Input"/> and writes up to
@@ -1665,6 +1869,9 @@ public sealed unsafe class WildcardSet
     }
 
     /// <summary>Returns all matching pattern IDs for <paramref name="input"/>.</summary>
+#if NET10_0_OR_GREATER
+    [OverloadResolutionPriority(1)]
+#endif
     public IEnumerable<int> EnumerateMatches(string input)
     {
         ThrowIfNull(input, nameof(input));
@@ -1910,4 +2117,41 @@ public sealed class WildcardSet<TValue>
             if (rented != null) ArrayPool<int>.Shared.Return(rented);
         }
     }
+
+#if NET10_0_OR_GREATER
+    /// <summary>
+    /// Invokes <paramref name="visitor"/> for every matching entry for UTF-8 <paramref name="utf8Input"/>
+    /// with zero heap allocation and early-exit support.
+    /// </summary>
+    public void MatchAll<TVisitor>(scoped ReadOnlySpan<byte> utf8Input, ref TVisitor visitor)
+        where TVisitor : struct, IWildcardMatchVisitor<TValue>, allows ref struct
+    {
+        var adapter = new ValueMatchVisitorAdapter<TValue, TVisitor>(_values, visitor);
+        _inner.MatchAll(utf8Input, ref adapter);
+        visitor = adapter.Inner;
+    }
+
+    /// <summary>
+    /// Invokes <paramref name="visitor"/> for every matching entry for <paramref name="input"/>
+    /// with zero heap allocation and early-exit support.
+    /// </summary>
+    public void MatchAll<TVisitor>(scoped ReadOnlySpan<char> input, ref TVisitor visitor)
+        where TVisitor : struct, IWildcardMatchVisitor<TValue>, allows ref struct
+    {
+        var adapter = new ValueMatchVisitorAdapter<TValue, TVisitor>(_values, visitor);
+        _inner.MatchAll(input, ref adapter);
+        visitor = adapter.Inner;
+    }
+
+    /// <summary>
+    /// Invokes <paramref name="visitor"/> for every matching entry for <paramref name="input"/>
+    /// with zero heap allocation and early-exit support.
+    /// </summary>
+    public void MatchAll<TVisitor>(string input, ref TVisitor visitor)
+        where TVisitor : struct, IWildcardMatchVisitor<TValue>, allows ref struct
+    {
+        WildcardSet.ThrowIfNull(input, nameof(input));
+        MatchAll(input.AsSpan(), ref visitor);
+    }
+#endif
 }

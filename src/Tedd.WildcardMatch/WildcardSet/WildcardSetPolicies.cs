@@ -142,6 +142,9 @@ internal readonly struct SingleLinePolicy : ILinePolicy
 }
 
 internal ref struct SpanMatchCollector
+#if NET10_0_OR_GREATER
+    : IWildcardMatchVisitor
+#endif
 {
     private readonly Span<int> _destination;
     internal int Count;
@@ -159,4 +162,15 @@ internal ref struct SpanMatchCollector
             _destination[Count] = patternId;
         Count++;
     }
+
+#if NET10_0_OR_GREATER
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Visit(int patternId)
+    {
+        if (Count < _destination.Length)
+            _destination[Count] = patternId;
+        Count++;
+        return true;
+    }
+#endif
 }

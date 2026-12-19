@@ -1089,14 +1089,19 @@ internal sealed class ExactHashIndex
     }
 #endif
 
-    internal void MatchAll<TCase>(SlabArena arena, ReadOnlySpan<byte> input, ref SpanMatchCollector collector)
+#if NET10_0_OR_GREATER
+    internal bool MatchAll<TCase, TVisitor>(SlabArena arena, scoped ReadOnlySpan<byte> input, ref TVisitor visitor)
         where TCase : struct, ICasePolicy
+        where TVisitor : struct, IWildcardMatchVisitor, allows ref struct
     {
         int len = input.Length;
         if ((uint)(len - _minLength) > (uint)(_maxLength - _minLength) || (len < 64 && (_lengthMask & (1UL << len)) == 0))
-            return;
+            return true;
 
         ulong hash = HashBytes<TCase>(input);
+        if (!MayContainBloom(hash))
+            return true;
+
         ulong h2 = 0x80UL | ((hash >> 57) & 0x7FUL);
         ulong h2Broadcast = h2 * 0x0101010101010101UL;
         uint expectedMeta = (uint)(len < LongLengthSentinel ? len : LongLengthSentinel) | ((uint)((hash >> 41) & 0xFFFFUL) << 16);
@@ -1104,7 +1109,6 @@ internal sealed class ExactHashIndex
         int bucketIdx = (int)hash & bucketMask;
         byte[]? singleSlab = arena.SingleSlab;
 
-#if NET10_0_OR_GREATER
         ref byte baseRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_bucketsRaw), (nuint)_bucketBaseOffset);
         while (true)
         {
@@ -1119,15 +1123,38 @@ internal sealed class ExactHashIndex
                 if ((uint)(packed >> 32) == expectedMeta)
                 {
                     int pid = VerifyMatch<TCase>(arena, singleSlab, (uint)packed, input);
-                    if (pid >= 0) collector.Add(pid);
+                    if (pid >= 0 && !visitor.Visit(pid))
+                        return false;
                 }
                 matchBits &= matchBits - 1;
             }
             if (tags < OverflowFlag)
-                return;
+                return true;
             bucketIdx = (bucketIdx + 1) & bucketMask;
         }
+    }
+
+    internal void MatchAll<TCase>(SlabArena arena, ReadOnlySpan<byte> input, ref SpanMatchCollector collector)
+        where TCase : struct, ICasePolicy =>
+        MatchAll<TCase, SpanMatchCollector>(arena, input, ref collector);
 #else
+    internal void MatchAll<TCase>(SlabArena arena, ReadOnlySpan<byte> input, ref SpanMatchCollector collector)
+        where TCase : struct, ICasePolicy
+    {
+        int len = input.Length;
+        if ((uint)(len - _minLength) > (uint)(_maxLength - _minLength) || (len < 64 && (_lengthMask & (1UL << len)) == 0))
+            return;
+
+        ulong hash = HashBytes<TCase>(input);
+        if (!MayContainBloom(hash))
+            return;
+
+        ulong h2 = 0x80UL | ((hash >> 57) & 0x7FUL);
+        uint expectedMeta = (uint)(len < LongLengthSentinel ? len : LongLengthSentinel) | ((uint)((hash >> 41) & 0xFFFFUL) << 16);
+        int bucketMask = _bucketMask;
+        int bucketIdx = (int)hash & bucketMask;
+        byte[]? singleSlab = arena.SingleSlab;
+
         byte[] raw = _bucketsRaw;
         int baseOff = _bucketBaseOffset;
         byte h2Byte = (byte)h2;
@@ -1151,6 +1178,6 @@ internal sealed class ExactHashIndex
             if (raw[bOff + 7] == 0) return;
             bucketIdx = (bucketIdx + 1) & bucketMask;
         }
-#endif
     }
+#endif
 }
