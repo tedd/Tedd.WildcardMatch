@@ -88,7 +88,7 @@ Constructors accept span patterns and copy them once into owned strings. Subsequ
 `WildcardMatch` is optimized for **one pattern × many inputs**. When you need the opposite — **one input checked against thousands or millions of wildcards** (such as DNS blacklists, URL/path filters, or routing tables) — use `WildcardSet` or `WildcardSet<TValue>`.
 
 `WildcardSet` compiles patterns once into an immutable, thread-safe, zero-GC chunked `byte[]` arena (`SlabArena`) partitioned by pattern shape:
-- **Exact literals** (`ads.example.com`) → SwissTable-style open-addressed hash index (`Vector128` 16-wide probing on .NET 10+).
+- **Exact literals** (`ads.example.com`) → 64-byte cache-line-aligned `Bucket64` hash index with SWAR tag probing, hardware SSE4.2 CRC32 adaptive partial-key hashing, L2-resident blocked Bloom filter, 64-bit length-bitmask rejection, zero-copy UTF-16 ASCII fast path, and `Sse.Prefetch0` batch lookup.
 - **Suffix wildcards** (`*.evil.com`) → reversed compressed Adaptive Radix Tree (`Node0`/`Node4`/`Node16`/`Node48`/`Node256`) packed in BFS order; lookups scan the input backwards with zero allocation.
 - **Prefix wildcards** (`https://bad.site/*`) → forward compressed Adaptive Radix Tree.
 - **Prefix+suffix & general wildcards** (`https://*.evil.com`, `*track*pixel*`, `host-???.net`) → compile-time n-gram frequency analysis routes `prefix*suffix` to the statistically rarer radix side and indexes general patterns by their rarest literal anchor.
@@ -119,6 +119,12 @@ bool found = set.TryMatch("exact.malware.net", out int id);   // true, id = 0 (f
 
 Span<int> matches = stackalloc int[16];
 int totalMatches = set.MatchAll("cdn.ads.tracker.com"u8, matches); // zero-alloc multi-match
+
+// .NET 10+: zero-alloc foreach enumeration (inline stack buffer, ArrayPool overflow) or ref struct IWildcardMatchVisitor
+foreach (int matchId in set.EnumerateMatches("cdn.ads.tracker.com"u8))
+{
+    Console.WriteLine(matchId);
+}
 ```
 
 For small or in-memory lists, convenience factories are available:

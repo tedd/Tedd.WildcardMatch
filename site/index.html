@@ -10,8 +10,8 @@
   <meta property="og:type" content="website">
   <title>Tedd.WildcardMatch — wildcard matching for .NET</title>
   <link rel="icon" href="assets/wildcard-icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css?v=2.6.0">
-  <script src="app.js?v=2.6.0" defer></script>
+  <link rel="stylesheet" href="styles.css?v=2.7.0">
+  <script src="app.js?v=2.7.0" defer></script>
   <noscript><style>.panel-tabs,.panel-graph{display:none}[data-tab-panel="table"]{display:block!important}</style></noscript>
   <link rel="stylesheet" href="https://tedd.no/shared/project.css">
   <script src="https://tedd.no/shared/project.js"></script>
@@ -74,7 +74,7 @@
       <div class="api-detail-grid">
         <article class="api-detail"><span class="step">01 / Convenient</span><h3>Extension or static call</h3><p><code>text.IsWildcardMatch(pattern)</code> and <code>WildcardMatch.IsMatch(text, pattern)</code> match strings, char spans, and UTF-8/byte spans directly without Regex translation.</p></article>
         <article class="api-detail"><span class="step">02 / 1 pattern × many inputs</span><h3>Reusable <code>WildcardMatch</code></h3><p><code>new WildcardMatch(pattern)</code> compiles SIMD/SWAR plans once and reuses them across strings, char spans, and byte spans. <code>WildcardRegex</code> generates the equivalent Regex lazily.</p></article>
-        <article class="api-detail"><span class="step">03 / Many patterns × 1 input</span><h3>Batch-compiled <code>WildcardSet</code></h3><p>Stream up to millions of UTF-8 or string patterns into <code>WildcardSetBuilder</code> and <code>Compile()</code> into a zero-GC <code>byte[]</code> slab arena with SwissTable hashing, forward/reversed ART radix trees, and rarest-anchor prefiltering.</p></article>
+        <article class="api-detail"><span class="step">03 / Many patterns × 1 input</span><h3>Batch-compiled <code>WildcardSet</code></h3><p>Stream up to millions of UTF-8 or string patterns into <code>WildcardSetBuilder</code> and <code>Compile()</code> into a zero-GC <code>byte[]</code> slab arena with cache-line-aligned <code>Bucket64</code> hashing (SSE4.2 CRC32 + L2 Bloom), forward/reversed ART radix trees, and rarest-anchor prefiltering.</p></article>
         <article class="api-detail"><span class="step">04 / Regex execution</span><h3>Compiled Regex instance</h3><p><code>new WildcardMatchRegex(pattern, WildcardOptions.Compiled)</code> compiles Regex execution. The direct engine accepts this flag without additional compilation.</p></article>
       </div>
       <p class="model-note">Options: <code>IgnoreCase</code>, <code>CultureInvariant</code>, <code>Singleline</code>, <code>Compiled</code>, and <code>RightToLeft</code>. Combine flags with <code>|</code>.</p>
@@ -136,7 +136,7 @@ WildcardSet set = builder.Compile(); // packs into zero-GC byte[] slabs
 bool hit = set.IsMatch("cdn.ADS.tracker.com"u8); // true
 bool found = set.TryMatch("exact.bad.net", out int patternId);</code></pre></div>
       </div>
-      <p class="model-note">Static span calls borrow both slices without materializing strings. Reusable <code>WildcardMatch</code> instances borrow each input and own a copy of the pattern. <code>WildcardSet</code> / <code>WildcardSet&lt;TValue&gt;</code> compiles patterns into a chunked <code>byte[]</code> slab arena (4-byte-aligned 32-bit addresses up to 16 GiB) with SwissTable exact hashing, BFS-packed forward/reversed Adaptive Radix Trees, and statistical rarest-anchor prefiltering. Supports <code>IsMatch</code>, fast unordered <code>TryMatch</code>, and zero-allocation <code>MatchAll(input, Span&lt;int&gt;)</code>.</p>
+      <p class="model-note">Static span calls borrow both slices without materializing strings. Reusable <code>WildcardMatch</code> instances borrow each input and own a copy of the pattern. <code>WildcardSet</code> / <code>WildcardSet&lt;TValue&gt;</code> compiles patterns into a chunked <code>byte[]</code> slab arena (4-byte-aligned 32-bit addresses up to 16 GiB) with cache-line-aligned <code>Bucket64</code> exact hashing (SWAR tag probing, SSE4.2 CRC32, L2 Bloom), BFS-packed forward/reversed Adaptive Radix Trees, and statistical rarest-anchor prefiltering. Supports <code>IsMatch</code>, fast unordered <code>TryMatch</code> / <code>TryMatchBatch</code> / <code>TryMatchBatchParallel</code>, and zero-allocation <code>MatchAll</code> (span or <code>ref struct</code> visitor) and <code>EnumerateMatches</code> (.NET 10+).</p>
       <div class="source-note"><div><strong>Bound execution for untrusted patterns.</strong><p>The default timeout is infinite. Instance constructors accept a <code>TimeSpan</code>; a timeout raises <code>RegexMatchTimeoutException</code>.</p></div><a href="https://github.com/tedd/Tedd.WildcardMatch/tree/main/src/Tedd.WildcardMatch">API source ↗</a></div>
     </section>
     <section class="section-shell benchmark-section" id="benchmarks">
