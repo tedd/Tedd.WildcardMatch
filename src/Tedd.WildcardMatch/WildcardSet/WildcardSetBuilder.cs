@@ -914,45 +914,95 @@ public sealed class WildcardSetBuilder
                 });
             }
 
-            long estArena = exactBytes + totalExact * 9L
-                + generalBytes + totalGen * 5L
-                + (prefixBytes + suffixBytes) + (totalPrefix + totalSuffix) * 12L
-                + 4096L;
-            int initialArenaCap = estArena >= (1L << SlabArena.DefaultSlabByteShift)
-                ? (1 << SlabArena.DefaultSlabByteShift)
-                : (int)estArena;
+            int remainingSuffix = totalSuffix;
+            ExactHashIndex.BuildItem[]? exactBuildArr = null;
+            int exactBuildCount = 0;
+            byte suffixDelim = 0;
+            bool hasDelimSuffix = false;
 
-            var finalArenaWriter = new SlabArenaWriter(initialCapacity: initialArenaCap);
+            if (totalSuffix >= 64 && TryDetectSuffixDelimiter(source, suffixArr.AsSpan(0, totalSuffix), out suffixDelim))
+            {
+                exactBuildArr = ArrayPool<ExactHashIndex.BuildItem>.Shared.Rent(totalExact + totalSuffix);
+                for (int i = 0; i < totalExact; i++)
+                {
+                    var (srcAddr, len, pid) = exactArr![i];
+                    exactBuildArr[exactBuildCount++] = new ExactHashIndex.BuildItem(srcAddr, 0, len, pid, 0);
+                }
 
-            ExactHashIndex? exactIndex = totalExact > 0
-                ? ExactHashIndex.Build(finalArenaWriter, exactArr.AsSpan(0, totalExact), foldAscii, source)
-                : null;
+                int writeSuffix = 0;
+                for (int i = 0; i < totalSuffix; i++)
+                {
+                    RadixIndex.BuildItem item = suffixArr![i];
+                    if (item.OtherLength == 0 && item.Length >= 2 && source.GetSpan(item.SrcAddr, item.SrcOffset, 1)[0] == suffixDelim)
+                    {
+                        exactBuildArr[exactBuildCount++] = new ExactHashIndex.BuildItem(item.SrcAddr, item.SrcOffset + 1, item.Length - 1, item.PatternId, 1);
+                        hasDelimSuffix = true;
+                    }
+                    else
+                    {
+                        suffixArr[writeSuffix++] = item;
+                    }
+                }
+                remainingSuffix = writeSuffix;
+            }
+            else if (totalExact > 0)
+            {
+                exactBuildArr = ArrayPool<ExactHashIndex.BuildItem>.Shared.Rent(totalExact);
+                for (int i = 0; i < totalExact; i++)
+                {
+                    var (srcAddr, len, pid) = exactArr![i];
+                    exactBuildArr[exactBuildCount++] = new ExactHashIndex.BuildItem(srcAddr, 0, len, pid, 0);
+                }
+            }
 
-            RadixIndex? suffixIndex = totalSuffix > 0
-                ? RadixIndex.Build(finalArenaWriter, suffixArr.AsSpan(0, totalSuffix), reversed: true, foldAscii, source)
-                : null;
+            try
+            {
+                bool hasExact = totalExact > 0;
+                long exactAndDelimBytes = hasDelimSuffix ? (exactBytes + suffixBytes) : exactBytes;
+                long estArena = exactAndDelimBytes + exactBuildCount * (hasExact && hasDelimSuffix ? 12L : 9L)
+                    + generalBytes + totalGen * 5L
+                    + prefixBytes + (hasDelimSuffix ? 0L : suffixBytes) + (totalPrefix + remainingSuffix) * 12L
+                    + 4096L;
+                int slabShift = SlabArena.ChooseSlabByteShift(estArena);
+                long slabMax = 1L << slabShift;
+                int initialArenaCap = estArena >= slabMax ? (int)slabMax : (int)estArena;
 
-            RadixIndex? prefixIndex = totalPrefix > 0
-                ? RadixIndex.Build(finalArenaWriter, prefixArr.AsSpan(0, totalPrefix), reversed: false, foldAscii, source)
-                : null;
+                var finalArenaWriter = new SlabArenaWriter(slabByteShift: slabShift, initialCapacity: initialArenaCap);
 
-            GeneralPatternIndex? generalIndex = (totalGen > 0 || (unicodeFallback != null && unicodeFallback.Count > 0))
-                ? GeneralPatternIndex.Build(finalArenaWriter, totalGen > 0 ? genItemsArr.AsSpan(0, totalGen) : ReadOnlySpan<GeneralPatternIndex.BuildItem>.Empty, unicodeFallback, options, source)
-                : null;
+                ExactHashIndex? exactIndex = exactBuildCount > 0
+                    ? ExactHashIndex.Build(finalArenaWriter, exactBuildArr.AsSpan(0, exactBuildCount), hasExact, hasDelimSuffix, suffixDelim, foldAscii, singleline, source)
+                    : null;
 
-            SlabArena arena = finalArenaWriter.Build();
+                RadixIndex? suffixIndex = remainingSuffix > 0
+                    ? RadixIndex.Build(finalArenaWriter, suffixArr.AsSpan(0, remainingSuffix), reversed: true, foldAscii, source)
+                    : null;
 
-            return new WildcardSet(
-                totalCount,
-                options,
-                singleline,
-                foldAscii,
-                anyContainsLf,
-                arena,
-                exactIndex,
-                suffixIndex,
-                prefixIndex,
-                generalIndex);
+                RadixIndex? prefixIndex = totalPrefix > 0
+                    ? RadixIndex.Build(finalArenaWriter, prefixArr.AsSpan(0, totalPrefix), reversed: false, foldAscii, source)
+                    : null;
+
+                GeneralPatternIndex? generalIndex = (totalGen > 0 || (unicodeFallback != null && unicodeFallback.Count > 0))
+                    ? GeneralPatternIndex.Build(finalArenaWriter, totalGen > 0 ? genItemsArr.AsSpan(0, totalGen) : ReadOnlySpan<GeneralPatternIndex.BuildItem>.Empty, unicodeFallback, options, source)
+                    : null;
+
+                SlabArena arena = finalArenaWriter.Build();
+
+                return new WildcardSet(
+                    totalCount,
+                    options,
+                    singleline,
+                    foldAscii,
+                    anyContainsLf,
+                    arena,
+                    exactIndex,
+                    suffixIndex,
+                    prefixIndex,
+                    generalIndex);
+            }
+            finally
+            {
+                if (exactBuildArr != null) ArrayPool<ExactHashIndex.BuildItem>.Shared.Return(exactBuildArr);
+            }
         }
         finally
         {
@@ -1208,25 +1258,66 @@ public sealed class WildcardSetBuilder
                 }
             }
 
+            ExactHashIndex.BuildItem[]? exactBuildArr = null;
             try
             {
-                // Pre-size finalArenaWriter to eliminate geometric doubling copies.
-                long estArena = exactBytes + exactItems.Count * 9L
+                int totalExact = exactItems.Count;
+                int totalSuffix = suffixItems.Count;
+                int remainingSuffix = totalSuffix;
+                int exactBuildCount = 0;
+                byte suffixDelim = 0;
+                bool hasDelimSuffix = false;
+
+                if (totalSuffix >= 64 && TryDetectSuffixDelimiter(source, suffixItems.AsSpan(), out suffixDelim))
+                {
+                    exactBuildArr = ArrayPool<ExactHashIndex.BuildItem>.Shared.Rent(totalExact + totalSuffix);
+                    ReadOnlySpan<(uint SrcAddr, int Length, int PatternId)> exSpan = exactItems.AsSpan();
+                    for (int i = 0; i < totalExact; i++)
+                        exactBuildArr[exactBuildCount++] = new ExactHashIndex.BuildItem(exSpan[i].SrcAddr, 0, exSpan[i].Length, exSpan[i].PatternId, 0);
+
+                    RadixIndex.BuildItem[] sufRaw = suffixItems.RawArray!;
+                    int writeSuffix = 0;
+                    for (int i = 0; i < totalSuffix; i++)
+                    {
+                        RadixIndex.BuildItem item = sufRaw[i];
+                        if (item.OtherLength == 0 && item.Length >= 2 && source.GetSpan(item.SrcAddr, item.SrcOffset, 1)[0] == suffixDelim)
+                        {
+                            exactBuildArr[exactBuildCount++] = new ExactHashIndex.BuildItem(item.SrcAddr, item.SrcOffset + 1, item.Length - 1, item.PatternId, 1);
+                            hasDelimSuffix = true;
+                        }
+                        else
+                        {
+                            sufRaw[writeSuffix++] = item;
+                        }
+                    }
+                    remainingSuffix = writeSuffix;
+                }
+                else if (totalExact > 0)
+                {
+                    exactBuildArr = ArrayPool<ExactHashIndex.BuildItem>.Shared.Rent(totalExact);
+                    ReadOnlySpan<(uint SrcAddr, int Length, int PatternId)> exSpan = exactItems.AsSpan();
+                    for (int i = 0; i < totalExact; i++)
+                        exactBuildArr[exactBuildCount++] = new ExactHashIndex.BuildItem(exSpan[i].SrcAddr, 0, exSpan[i].Length, exSpan[i].PatternId, 0);
+                }
+
+                bool hasExact = totalExact > 0;
+                // Pre-size finalArenaWriter to eliminate geometric doubling copies and keep large sets in a single slab.
+                long estArena = (hasDelimSuffix ? exactBytes + suffixBytes : exactBytes) + exactBuildCount * (hasExact && hasDelimSuffix ? 12L : 9L)
                     + generalBytes + generalCount * 5L
-                    + (prefixBytes + suffixBytes) + (prefixItems.Count + suffixItems.Count) * 12L
+                    + prefixBytes + (hasDelimSuffix ? 0L : suffixBytes) + (prefixItems.Count + remainingSuffix) * 12L
                     + 4096L;
-                int initialArenaCap = estArena >= (1L << SlabArena.DefaultSlabByteShift)
-                    ? (1 << SlabArena.DefaultSlabByteShift)
-                    : (int)estArena;
+                int slabShift = SlabArena.ChooseSlabByteShift(estArena);
+                long slabMax = 1L << slabShift;
+                int initialArenaCap = estArena >= slabMax ? (int)slabMax : (int)estArena;
 
-                var finalArenaWriter = new SlabArenaWriter(initialCapacity: initialArenaCap);
+                var finalArenaWriter = new SlabArenaWriter(slabByteShift: slabShift, initialCapacity: initialArenaCap);
 
-                ExactHashIndex? exactIndex = exactItems.Count > 0
-                    ? ExactHashIndex.Build(finalArenaWriter, exactItems.AsSpan(), foldAscii, source)
+                ExactHashIndex? exactIndex = exactBuildCount > 0
+                    ? ExactHashIndex.Build(finalArenaWriter, exactBuildArr.AsSpan(0, exactBuildCount), hasExact, hasDelimSuffix, suffixDelim, foldAscii, singleline, source)
                     : null;
 
-                RadixIndex? suffixIndex = suffixItems.Count > 0
-                    ? RadixIndex.Build(finalArenaWriter, suffixItems.AsSpan(), reversed: true, foldAscii, source)
+                RadixIndex? suffixIndex = remainingSuffix > 0
+                    ? RadixIndex.Build(finalArenaWriter, suffixItems.RawArray.AsSpan(0, remainingSuffix), reversed: true, foldAscii, source)
                     : null;
 
                 RadixIndex? prefixIndex = prefixItems.Count > 0
@@ -1253,6 +1344,7 @@ public sealed class WildcardSetBuilder
             }
             finally
             {
+                if (exactBuildArr != null) ArrayPool<ExactHashIndex.BuildItem>.Shared.Return(exactBuildArr);
                 if (generalItemsRented != null) ArrayPool<GeneralPatternIndex.BuildItem>.Shared.Return(generalItemsRented);
             }
         }
@@ -1266,6 +1358,52 @@ public sealed class WildcardSetBuilder
             if (bigramFreq != null) ArrayPool<int>.Shared.Return(bigramFreq);
             if (unigramFreq != null) ArrayPool<int>.Shared.Return(unigramFreq);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsCandidateSuffixDelimiter(byte b) =>
+        b == (byte)'.' || b == (byte)'/' || b == (byte)'\\' || b == (byte)':' || b == (byte)'-' || b == (byte)'_' || b == (byte)'@';
+
+    private static bool TryDetectSuffixDelimiter(PatternSource source, ReadOnlySpan<RadixIndex.BuildItem> suffixItems, out byte bestDelim)
+    {
+        bestDelim = 0;
+        int n = suffixItems.Length;
+        if (n < 64) return false;
+
+        int stride = n > 1024 ? (n / 1024) | 1 : 1;
+        Span<int> counts = stackalloc int[128];
+        counts.Clear();
+        int sampledPure = 0;
+        for (int i = 0; i < n; i += stride)
+        {
+            RadixIndex.BuildItem item = suffixItems[i];
+            if (item.OtherLength != 0 || item.Length < 2) continue;
+            sampledPure++;
+            byte b0 = source.GetSpan(item.SrcAddr, item.SrcOffset, 1)[0];
+            if (b0 < 128 && IsCandidateSuffixDelimiter(b0))
+                counts[b0]++;
+        }
+
+        if (sampledPure == 0) return false;
+        int bestCount = 0;
+        byte bestByte = 0;
+        ReadOnlySpan<byte> candidates = stackalloc byte[] { (byte)'.', (byte)'/', (byte)'\\', (byte)':', (byte)'-', (byte)'_', (byte)'@' };
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            byte c = candidates[i];
+            if (counts[c] > bestCount)
+            {
+                bestCount = counts[c];
+                bestByte = c;
+            }
+        }
+
+        if (bestCount * 2 >= sampledPure && (long)bestCount * stride >= 64)
+        {
+            bestDelim = bestByte;
+            return true;
+        }
+        return false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

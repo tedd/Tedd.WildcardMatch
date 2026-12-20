@@ -14,6 +14,19 @@ internal sealed class SlabArena
 
     // Default slab size: 16 MiB (1 << 24 bytes = 1 << 22 aligned 4-byte words).
     internal const int DefaultSlabByteShift = 24;
+    // Maximum dynamic slab size: 256 MiB (1 << 28 bytes = 1 << 26 aligned 4-byte words; up to 64 slabs = 16 GiB).
+    internal const int MaxSlabByteShift = 28;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int ChooseSlabByteShift(long estimatedBytes)
+    {
+        if (estimatedBytes <= (1L << DefaultSlabByteShift))
+            return DefaultSlabByteShift;
+        int shift = DefaultSlabByteShift + 1;
+        while (shift < MaxSlabByteShift && estimatedBytes > (1L << shift))
+            shift++;
+        return shift;
+    }
 
     private readonly byte[][] _slabs;
     internal readonly byte[]? SingleSlab;

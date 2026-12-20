@@ -1054,4 +1054,331 @@ public class WildcardSetTest
         Assert.Equal([0, 1, 2], smallIds);
     }
 #endif
+
+    [Theory]
+    [InlineData(WildcardOptions.None)]
+    [InlineData(WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant)]
+    [InlineData(WildcardOptions.Singleline | WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant)]
+    public void DelimitedSuffix_UnifiedIndex_FullApiParity(WildcardOptions options)
+    {
+        // >= 64 delimited *.domain patterns triggers unified ExactHashIndex delimited suffix mode,
+        // plus one non-delimited suffix (*special-tail) that routes to RadixIndex.
+        var patterns = new List<string>(90);
+        for (int i = 0; i < 80; i++)
+            patterns.Add($"*.blocked{i:D2}.example.com");
+        patterns.Add("*special-tail");
+        patterns.Add("exact.only.org");
+
+        WildcardSet set = WildcardSet.Create(patterns, options);
+        bool ignoreCase = (options & WildcardOptions.IgnoreCase) != 0;
+        bool singleline = (options & WildcardOptions.Singleline) != 0;
+
+        string longPrefix = new string('a', 70);
+        string[] queries =
+        [
+            "sub.blocked00.example.com",
+            "SUB.BLOCKED00.EXAMPLE.COM",
+            "deep.nested.blocked79.example.com",
+            $"{longPrefix}.blocked42.example.com", // > 64 bytes -> MatchDelimSuffixLong
+            "caf\u00e9.blocked15.example.com",     // non-ASCII UTF-16 prefix matching ASCII *.suffix
+            "bad\nline.blocked10.example.com",     // embedded LF before delimiter
+            "blocked00.example.com",               // missing leading dot -> miss
+            "foo.special-tail",                    // routed to RadixIndex
+            "exact.only.org",
+            "EXACT.ONLY.ORG",
+            "benign.google.com",
+            "short",
+            ""
+        ];
+
+        byte[][] utf8Queries = queries.Select(Utf8).ToArray();
+        ReadOnlyMemory<byte>[] memQueries = utf8Queries.Select(b => (ReadOnlyMemory<byte>)b).ToArray();
+
+        int[] batchStr = new int[queries.Length];
+        int[] batchArr = new int[queries.Length];
+        int[] batchMem = new int[queries.Length];
+        int hitsStr = set.TryMatchBatch(queries, batchStr);
+        int hitsArr = set.TryMatchBatch(utf8Queries, batchArr);
+        int hitsMem = set.TryMatchBatch(memQueries, batchMem);
+
+        int expectedHits = 0;
+        int[] allBuf = new int[16];
+        for (int q = 0; q < queries.Length; q++)
+        {
+            string input = queries[q];
+            var expected = new List<int>();
+            for (int p = 0; p < patterns.Count; p++)
+            {
+                if (WildcardMatch.IsMatch(input, patterns[p], options))
+                    expected.Add(p);
+            }
+
+            bool shouldMatch = expected.Count > 0;
+            if (shouldMatch) expectedHits++;
+
+            Assert.Equal(shouldMatch, set.IsMatch(input));
+            Assert.Equal(shouldMatch, set.IsMatch(utf8Queries[q]));
+            Assert.Equal(shouldMatch, set.TryMatch(input, out int pidStr));
+            Assert.Equal(shouldMatch, set.TryMatch(utf8Queries[q], out int pidUtf8));
+
+            if (shouldMatch)
+            {
+                Assert.Contains(pidStr, expected);
+                Assert.Contains(pidUtf8, expected);
+                Assert.Contains(batchStr[q], expected);
+                Assert.Contains(batchArr[q], expected);
+                Assert.Contains(batchMem[q], expected);
+            }
+            else
+            {
+                Assert.Equal(-1, pidStr);
+                Assert.Equal(-1, pidUtf8);
+                Assert.Equal(-1, batchStr[q]);
+                Assert.Equal(-1, batchArr[q]);
+                Assert.Equal(-1, batchMem[q]);
+            }
+
+            int allCount = set.MatchAll(input, allBuf);
+            Assert.Equal(expected.Count, allCount);
+            int[] actual = allBuf.Take(allCount).OrderBy(x => x).ToArray();
+            Assert.Equal(expected, actual);
+
+            // Explicitly verify embedded LF behavior
+            if (q == 5)
+                Assert.Equal(singleline, shouldMatch);
+            if (q == 1)
+                Assert.Equal(ignoreCase, shouldMatch);
+        }
+
+        Assert.Equal(expectedHits, hitsStr);
+        Assert.Equal(expectedHits, hitsArr);
+        Assert.Equal(expectedHits, hitsMem);
+    }
+
+    [Fact]
+    public void UnifiedExactAndDelimitedSuffix_OverlappingKeysAndDuplicates_Parity()
+    {
+        var patterns = new List<string>(200);
+        for (int i = 0; i < 80; i++)
+        {
+            patterns.Add($"host{i:D2}.example.com");
+            patterns.Add($"*.host{i:D2}.example.com");
+        }
+        // Add duplicate exact and duplicate suffix entries
+        patterns.Add("host05.example.com");
+        patterns.Add("HOST05.EXAMPLE.COM");
+        patterns.Add("*.host05.example.com");
+        patterns.Add("*.HOST05.EXAMPLE.COM");
+        patterns.Add("*.example.com");
+
+        var opts = WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant;
+        WildcardSet set = WildcardSet.Create(patterns, opts);
+
+        string[] queries =
+        [
+            "host05.example.com",
+            "HOST05.EXAMPLE.COM",
+            "sub.host05.example.com",
+            "a.b.host05.example.com",
+            "other.example.com",
+            "caf\u00e9.host05.example.com",
+            "clean.unrelated.org"
+        ];
+
+        int[] allBuf = new int[32];
+        byte[][] utf8 = queries.Select(Utf8).ToArray();
+        int[] bStr = new int[queries.Length];
+        int[] bArr = new int[queries.Length];
+        set.TryMatchBatch(queries, bStr);
+        set.TryMatchBatch(utf8, bArr);
+
+        for (int q = 0; q < queries.Length; q++)
+        {
+            var expected = new List<int>();
+            for (int p = 0; p < patterns.Count; p++)
+                if (WildcardMatch.IsMatch(queries[q], patterns[p], opts))
+                    expected.Add(p);
+
+            Assert.Equal(expected.Count > 0, set.IsMatch(queries[q]));
+            Assert.Equal(expected.Count > 0, set.IsMatch(utf8[q]));
+
+            if (expected.Count > 0)
+            {
+                Assert.Contains(bStr[q], expected);
+                Assert.Contains(bArr[q], expected);
+            }
+            else
+            {
+                Assert.Equal(-1, bStr[q]);
+                Assert.Equal(-1, bArr[q]);
+            }
+
+            int cnt = set.MatchAll(queries[q], allBuf);
+            Assert.Equal(expected.Count, cnt);
+            Assert.Equal(expected, allBuf.Take(cnt).OrderBy(x => x).ToArray());
+
+            int cntUtf8 = set.MatchAll(utf8[q], allBuf);
+            Assert.Equal(expected.Count, cntUtf8);
+            Assert.Equal(expected, allBuf.Take(cntUtf8).OrderBy(x => x).ToArray());
+        }
+    }
+
+    [Fact]
+    public void DelimitedSuffix_SubsumptionPruning_5kPatterns_MatchAllParity()
+    {
+        // Build >= 4,096 patterns where > 50% are nested subdomains of listed *.parent patterns,
+        // triggering parallel Pass 3b subsumption pruning + _subsumed MatchAll side table.
+        var patterns = new List<string>(6000);
+        for (int i = 0; i < 1500; i++)
+        {
+            string root = $"dom{i:D4}.example.com";
+            patterns.Add(root);
+            patterns.Add($"*.{root}");
+            patterns.Add($"sub.{root}");
+            patterns.Add($"*.sub.{root}");
+        }
+        // Add duplicates on both primary and subsumed entries + an embedded-LF exact entry (must NOT be subsumed!)
+        patterns.Add("*.dom0001.example.com");
+        patterns.Add("sub.dom0001.example.com");
+        patterns.Add("*.sub.dom0001.example.com");
+        patterns.Add("bad\nprefix.dom0001.example.com");
+
+        var opts = WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant;
+        WildcardSet set = WildcardSet.Create(patterns, opts);
+
+        string[] queries =
+        [
+            "dom0001.example.com",
+            "sub.dom0001.example.com",
+            "deep.sub.dom0001.example.com",
+            "x.y.sub.dom1499.example.com",
+            "bad\nprefix.dom0001.example.com",
+            "bad\nother.dom0001.example.com",
+            "caf\u00e9.dom0001.example.com",
+            "clean.benign.org"
+        ];
+
+        byte[][] utf8 = queries.Select(Utf8).ToArray();
+        int[] batchStr = new int[queries.Length];
+        int[] batchArr = new int[queries.Length];
+        set.TryMatchBatch(queries, batchStr);
+        set.TryMatchBatch(utf8, batchArr);
+
+        int[] allBuf = new int[32];
+        for (int q = 0; q < queries.Length; q++)
+        {
+            var expected = new List<int>();
+            for (int p = 0; p < patterns.Count; p++)
+                if (WildcardMatch.IsMatch(queries[q], patterns[p], opts))
+                    expected.Add(p);
+
+            Assert.Equal(expected.Count > 0, set.IsMatch(queries[q]));
+            Assert.Equal(expected.Count > 0, set.IsMatch(utf8[q]));
+
+            if (expected.Count > 0)
+            {
+                Assert.Contains(batchStr[q], expected);
+                Assert.Contains(batchArr[q], expected);
+            }
+            else
+            {
+                Assert.Equal(-1, batchStr[q]);
+                Assert.Equal(-1, batchArr[q]);
+            }
+
+            int cnt = set.MatchAll(queries[q], allBuf);
+            Assert.Equal(expected.Count, cnt);
+            Assert.Equal(expected, allBuf.Take(cnt).OrderBy(x => x).ToArray());
+
+#if NET10_0_OR_GREATER
+            var enumIds = new List<int>();
+            foreach (int id in set.EnumerateMatches(utf8[q]))
+                enumIds.Add(id);
+            enumIds.Sort();
+            Assert.Equal(expected, enumIds);
+#endif
+        }
+    }
+
+    [Fact]
+    public void ExactDeduplication_ParallelBuild_8kWithDuplicates_MatchAllParity()
+    {
+        var patterns = new List<string>(8000);
+        for (int i = 0; i < 5000; i++)
+            patterns.Add($"exact-host-{i:D5}.example.net");
+        // 3,000 duplicates with mixed casing
+        for (int i = 0; i < 3000; i++)
+            patterns.Add(i % 2 == 0 ? $"EXACT-HOST-{i:D5}.EXAMPLE.NET" : $"exact-host-{i:D5}.example.net");
+
+        var opts = WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant;
+        WildcardSet set = WildcardSet.Create(patterns, opts);
+
+        string[] queries = new string[64];
+        for (int i = 0; i < 32; i++) queries[i] = $"exact-host-{i * 100:D5}.example.net";
+        for (int i = 32; i < 64; i++) queries[i] = $"missing-host-{i:D5}.example.org";
+        byte[][] utf8 = queries.Select(Utf8).ToArray();
+
+        int[] bStr = new int[queries.Length];
+        int[] bArr = new int[queries.Length];
+        int hitsStr = set.TryMatchBatch(queries, bStr);
+        int hitsArr = set.TryMatchBatch(utf8, bArr);
+        Assert.Equal(32, hitsStr);
+        Assert.Equal(32, hitsArr);
+
+        int[] allBuf = new int[8];
+        // Index 0..2999 appear twice (at i and 5000 + i)
+        int c0 = set.MatchAll("EXACT-HOST-00000.EXAMPLE.NET", allBuf);
+        Assert.Equal(2, c0);
+        Assert.Equal([0, 5000], allBuf.Take(2).OrderBy(x => x).ToArray());
+
+        // Index 4500 appears once
+        int c4500 = set.MatchAll("exact-host-04500.example.net", allBuf);
+        Assert.Equal(1, c4500);
+        Assert.Equal(4500, allBuf[0]);
+    }
+
+    [Theory]
+    [InlineData(WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant)]
+    [InlineData(WildcardOptions.None)]
+    [InlineData(WildcardOptions.Singleline | WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant)]
+    public void GeneralPatternIndex_PureContainsAndAnchor8_EdgeCases(WildcardOptions options)
+    {
+        string[] patterns =
+        [
+            "*abcd*",                     // 4-char literal (no Anchor8, PureContains active)
+            "*wxyz123*",                  // 7-char literal (no Anchor8, PureContains active)
+            "*tracker-analytics-v2*",     // >= 8-char literal (Anchor8 + PureContains active)
+            "*prefix-run*suffix-run*",    // multi-star (Anchor8 active, PureContains inactive)
+        ];
+
+        WildcardSet set = WildcardSet.Create(patterns, options);
+        string[] queries =
+        [
+            "xxABCDyy",
+            "xxabcdyy",
+            "a-wxyz123-b",
+            "tracker-wrong-then-tracker-analytics-v2-end", // repeated quadgram, 2nd occurrence matches!
+            "TRACKER-ANALYTICS-V2",
+            "first\ntracker-analytics-v2\nlast",           // LF tests Singleline vs default
+            "xx-prefix-run-middle-suffix-run-yy",
+            "completely-unrelated-string"
+        ];
+
+        int[] allBuf = new int[8];
+        for (int q = 0; q < queries.Length; q++)
+        {
+            string input = queries[q];
+            var expected = new List<int>();
+            for (int p = 0; p < patterns.Length; p++)
+                if (WildcardMatch.IsMatch(input, patterns[p], options))
+                    expected.Add(p);
+
+            Assert.Equal(expected.Count > 0, set.IsMatch(input));
+            Assert.Equal(expected.Count > 0, set.IsMatch(Utf8(input)));
+
+            int cnt = set.MatchAll(input, allBuf);
+            Assert.Equal(expected.Count, cnt);
+            Assert.Equal(expected, allBuf.Take(cnt).OrderBy(x => x).ToArray());
+        }
+    }
 }
