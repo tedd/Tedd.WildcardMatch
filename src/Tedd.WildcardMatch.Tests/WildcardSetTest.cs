@@ -1381,4 +1381,49 @@ public class WildcardSetTest
             Assert.Equal(expected, allBuf.Take(cnt).OrderBy(x => x).ToArray());
         }
     }
+
+    [Fact]
+    public void LargeSequentialSuffixPatterns_SharedCommonSuffix_NoHangAndZeroAlloc()
+    {
+        // Regression test for v2.8.0 hang when 200,000 sequential *.host{i}.example.com patterns share
+        // the same 8-byte prefix+suffix partial hash groups.
+        var builder = new WildcardSetBuilder(WildcardOptions.IgnoreCase | WildcardOptions.CultureInvariant);
+        for (int i = 0; i < 200_000; i++)
+            builder.Add(Encoding.UTF8.GetBytes($"*.host{i}.example.com"));
+        builder.Add("plain.example.com"u8);
+
+        WildcardSet set = builder.Compile();
+
+        Assert.True(set.IsMatch("a.b.host199999.example.com".AsSpan()));
+        Assert.True(set.IsMatch("A.B.HOST0.EXAMPLE.COM".AsSpan()));
+        Assert.True(set.IsMatch("sub.host100042.example.com".AsSpan()));
+        Assert.True(set.IsMatch("plain.example.com".AsSpan()));
+        Assert.True(set.IsMatch("PLAIN.EXAMPLE.COM".AsSpan()));
+        Assert.False(set.IsMatch("host199999.example.com".AsSpan()));
+        Assert.False(set.IsMatch("a.host200000.example.com".AsSpan()));
+        Assert.False(set.IsMatch("sub.plain.example.com".AsSpan()));
+        Assert.False(set.IsMatch("unrelated.domain.org".AsSpan()));
+
+        // Verify UTF-8 parity too
+        Assert.True(set.IsMatch("a.b.host199999.example.com"u8));
+        Assert.False(set.IsMatch("host199999.example.com"u8));
+        Assert.False(set.IsMatch("a.host200000.example.com"u8));
+
+        // Verify zero-allocation IsMatch(ReadOnlySpan<char>) after JIT warmup
+        ReadOnlySpan<char> hitSpan = "a.b.host199999.example.com".AsSpan();
+        ReadOnlySpan<char> missSpan = "a.host200000.example.com".AsSpan();
+        for (int i = 0; i < 64; i++)
+        {
+            _ = set.IsMatch(hitSpan);
+            _ = set.IsMatch(missSpan);
+        }
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 1000; i++)
+        {
+            Assert.True(set.IsMatch(hitSpan));
+            Assert.False(set.IsMatch(missSpan));
+        }
+        long after = GC.GetAllocatedBytesForCurrentThread();
+        Assert.Equal(0, after - before);
+    }
 }

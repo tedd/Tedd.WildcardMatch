@@ -188,7 +188,7 @@ internal sealed class ExactHashIndex
         {
             fixed (BuildItem* itemsPtr = &MemoryMarshal.GetReference(items))
             {
-                return BuildParallel(arena, itemsPtr, n, hasExact, hasDelimSuffix, delimiter, asciiIgnoreCase, singleline, usePartialHash, enableSubsumption, buildBloom, source, precomputedHashes, precomputedUniqueCount, precomputedAllAscii, precomputedMinBodyDelims);
+                return BuildParallel(arena, itemsPtr, n, hasExact, hasDelimSuffix, delimiter, asciiIgnoreCase, singleline, usePartialHash, enableSubsumption, buildBloom, source, precomputedHashes, precomputedUniqueCount, precomputedAllAscii, precomputedMinBodyDelims, forceFullSizing: false);
             }
         }
 
@@ -211,7 +211,8 @@ internal sealed class ExactHashIndex
         ulong[]? precomputedHashes,
         int precomputedUniqueCount,
         bool precomputedAllAscii,
-        int precomputedMinBodyDelims)
+        int precomputedMinBodyDelims,
+        bool forceFullSizing)
     {
         bool dualHeader = hasExact && hasDelimSuffix;
         int baseHeaderSize = dualHeader ? 8 : 4;
@@ -231,7 +232,8 @@ internal sealed class ExactHashIndex
         var chunkSfMask = new ulong[actualChunks];
         var chunkMinBodyDelims = new int[actualChunks];
         var chunkAllAscii = new bool[actualChunks];
-        var chunkSampleHashes = ownsHashes ? new List<ulong>[actualChunks] : null;
+        var chunkSampleEntries = ownsHashes ? new List<(ulong Hash, int ItemIndex)>[actualChunks] : null;
+        int retryMode = 0; // 1 = retry full hash, 2 = retry full sizing + full hash
 
         try
         {
@@ -257,7 +259,7 @@ internal sealed class ExactHashIndex
                     ulong sfMask = 0;
                     int minDelims = int.MaxValue;
                     bool cAscii = true;
-                    var samples = new List<ulong>(Math.Max(8, (e - s) >> 8));
+                    var samples = new List<(ulong Hash, int ItemIndex)>(Math.Max(8, (e - s) >> 8));
                     ulong emptyHash = HashOrdinalBytes(ReadOnlySpan<byte>.Empty, usePartialHash);
 
                     for (int i = s; i < e; i++)
@@ -303,7 +305,7 @@ internal sealed class ExactHashIndex
 
                         hashes[i] = h;
                         if ((h & 255UL) == 0)
-                            samples.Add(h);
+                            samples.Add((h, i));
                     }
 
                     chunkExMin[c] = exMin;
@@ -314,7 +316,7 @@ internal sealed class ExactHashIndex
                     chunkSfMask[c] = sfMask;
                     chunkMinBodyDelims[c] = minDelims;
                     chunkAllAscii[c] = cAscii;
-                    chunkSampleHashes![c] = samples;
+                    chunkSampleEntries![c] = samples;
                 });
 
                 minBodyDelims = int.MaxValue;
@@ -330,23 +332,51 @@ internal sealed class ExactHashIndex
                     sfLenMask |= chunkSfMask[c];
                     if (chunkMinBodyDelims[c] < minBodyDelims) minBodyDelims = chunkMinBodyDelims[c];
                     allAscii &= chunkAllAscii[c];
-                    sampleTotal += chunkSampleHashes![c].Count;
+                    sampleTotal += chunkSampleEntries![c].Count;
                 }
                 if (!hasDelimSuffix || minBodyDelims == int.MaxValue) minBodyDelims = 0;
 
                 sizingCount = n;
-                if (sampleTotal >= 64)
+                if (!forceFullSizing && sampleTotal >= 64)
                 {
-                    var uniqueSamples = new HashSet<ulong>(sampleTotal);
+                    // Distinguish true duplicate keys from partial-hash collisions!
+                    var sampleSeen = new Dictionary<ulong, int>(sampleTotal);
+                    int uniqueKeySamples = 0;
+                    int sampleHashCollisions = 0;
                     for (int c = 0; c < actualChunks; c++)
                     {
-                        var list = chunkSampleHashes![c];
+                        var list = chunkSampleEntries![c];
                         for (int i = 0; i < list.Count; i++)
-                            uniqueSamples.Add(list[i]);
+                        {
+                            var (sh, itemIdx) = list[i];
+                            if (sampleSeen.TryGetValue(sh, out int prevIdx))
+                            {
+                                BuildItem a = itemsPtr[prevIdx];
+                                BuildItem b = itemsPtr[itemIdx];
+                                if (!KeysEqual(a.SrcAddr, a.SrcOffset, a.Length, b.SrcAddr, b.SrcOffset, b.Length, asciiIgnoreCase, source))
+                                {
+                                    sampleHashCollisions++;
+                                    uniqueKeySamples++;
+                                }
+                            }
+                            else
+                            {
+                                sampleSeen.Add(sh, itemIdx);
+                                uniqueKeySamples++;
+                            }
+                        }
                     }
-                    if (uniqueSamples.Count * 100 < sampleTotal * 95)
+
+                    // If partial hashing exhibits > 5% true collisions across the dataset, fall back to full hashing immediately.
+                    if (usePartialHash && sampleHashCollisions * 20 > sampleTotal)
                     {
-                        long estUnique = (long)uniqueSamples.Count * 256L;
+                        retryMode = 1;
+                        goto CleanupAndRetry;
+                    }
+
+                    if (uniqueKeySamples * 100 < sampleTotal * 95)
+                    {
+                        long estUnique = (long)uniqueKeySamples * 256L;
                         long padded = (estUnique * 108L) / 100L;
                         sizingCount = (int)Math.Min(n, Math.Max(64L, padded));
                     }
@@ -373,7 +403,7 @@ internal sealed class ExactHashIndex
                     }
                 }
                 if (!hasDelimSuffix) minBodyDelims = 0;
-                sizingCount = precomputedUniqueCount > 0 ? precomputedUniqueCount : n;
+                sizingCount = forceFullSizing ? n : (precomputedUniqueCount > 0 ? precomputedUniqueCount : n);
             }
 
             int bucketCount = BuildPartitions;
@@ -584,8 +614,21 @@ internal sealed class ExactHashIndex
                     List<UniqueRecord>? overflowRecs = null;
                     int overflowArenaBytes = 0;
                     int totalDupCount = 0;
+                    int totalPlaced = 0;
                     for (int p = 0; p < BuildPartitions; p++)
+                    {
                         if (partDuplicates[p] != null) totalDupCount += partDuplicates[p]!.Count;
+                        totalPlaced += partUniqueCounts[p];
+                    }
+
+                    // Hard capacity invariant: never allow the table to exceed 87.5% load or spin infinitely if
+                    // cardinality estimation under-predicted on an adversarial or high-collision input.
+                    int maxLoadSlots = (int)(((long)bucketCount * SlotsPerBucket * 7L) / 8L);
+                    if (totalPlaced >= maxLoadSlots)
+                    {
+                        retryMode = 2;
+                        goto CleanupAndRetry;
+                    }
 
                     List<ulong>? overflowDups = null;
                     byte* basePtrSeq = rawPtr + bucketBaseOffset;
@@ -611,16 +654,21 @@ internal sealed class ExactHashIndex
                             uint kindFlag = item.Kind == 0 ? FlagExactMeta : FlagSuffixMeta;
 
                             int bIdx = startBucket;
-                            while (true)
+                            bool done = false;
+                            for (int probes = 0; probes < bucketCount; probes++)
                             {
                                 byte* b = basePtrSeq + ((nint)bIdx << 6);
                                 ulong* slots = (ulong*)b;
-                                bool done = false;
                                 for (int s = 0; s < SlotsPerBucket; s++)
                                 {
                                     byte t = b[s];
                                     if (t == 0)
                                     {
+                                        if (++totalPlaced >= maxLoadSlots)
+                                        {
+                                            retryMode = 2;
+                                            goto CleanupAndRetry;
+                                        }
                                         overflowRecs ??= new List<UniqueRecord>();
                                         int ovfTag = overflowRecs.Count;
                                         // Distinguish overflow UniqueRecord indices with high bit (bit 31) of low 32-bit slot!
@@ -695,6 +743,11 @@ internal sealed class ExactHashIndex
                                 if (done) break;
                                 b[7] = 1;
                                 bIdx = (bIdx + 1) & bucketMask;
+                            }
+                            if (!done)
+                            {
+                                retryMode = 2;
+                                goto CleanupAndRetry;
                             }
                         }
                     }
@@ -1006,11 +1059,27 @@ internal sealed class ExactHashIndex
                 ArrayPool<UniqueRecord>.Shared.Return(uniqueRecs);
                 if (itemToUnique != null) ArrayPool<uint>.Shared.Return(itemToUnique);
             }
+        CleanupAndRetry: ;
         }
         finally
         {
             if (ownsHashes) ArrayPool<ulong>.Shared.Return(hashes);
         }
+
+        if (retryMode == 1)
+        {
+            return BuildParallel(
+                arena, itemsPtr, n, hasExact, hasDelimSuffix, delimiter, asciiIgnoreCase, singleline,
+                usePartialHash: false, enableSubsumption, buildBloom, source,
+                precomputedHashes: null, precomputedUniqueCount: 0, precomputedAllAscii: false, precomputedMinBodyDelims: 0,
+                forceFullSizing: forceFullSizing);
+        }
+
+        return BuildParallel(
+            arena, itemsPtr, n, hasExact, hasDelimSuffix, delimiter, asciiIgnoreCase, singleline,
+            usePartialHash: false, enableSubsumption, buildBloom, source,
+            precomputedHashes: null, precomputedUniqueCount: n, precomputedAllAscii: precomputedAllAscii, precomputedMinBodyDelims: precomputedMinBodyDelims,
+            forceFullSizing: true);
     }
 
     private static unsafe bool HasSuffixParentInBuildTable(
@@ -1411,14 +1480,14 @@ internal sealed class ExactHashIndex
     private static bool ShouldUsePartialHash(ReadOnlySpan<BuildItem> items, bool asciiIgnoreCase, PatternSource source)
     {
         int n = items.Length;
-        int stride = n > 2048 ? (n / 2048) | 1 : 1;
         int distinctLong = 0;
         int trueCollisions = 0;
         Dictionary<ulong, (uint SrcAddr, int SrcOffset, int Length)>? seen = null;
-        for (int i = 0; i < n && distinctLong < 2048; i += stride)
+
+        void SampleIndex(int idx, ReadOnlySpan<BuildItem> arr)
         {
-            BuildItem item = items[i];
-            if (item.Length <= 16) continue;
+            BuildItem item = arr[idx];
+            if (item.Length <= 16) return;
             seen ??= new Dictionary<ulong, (uint, int, int)>(256);
             ReadOnlySpan<byte> raw = source.GetSpan(item.SrcAddr, item.SrcOffset, item.Length);
             ulong h = asciiIgnoreCase
@@ -1438,6 +1507,26 @@ internal sealed class ExactHashIndex
                 distinctLong++;
             }
         }
+
+        // Sample both local contiguous clusters (catches sequential numbering like *.host0..host199999.example.com
+        // where fixed-stride sampling aliases with prefix groups) and global strided points across the full set.
+        if (n > 512)
+        {
+            const int window = 32;
+            int w0 = 0;
+            int w1 = n >> 2;
+            int w2 = n >> 1;
+            int w3 = n - window;
+            for (int j = 0; j < window; j++) SampleIndex(w0 + j, items);
+            for (int j = 0; j < window; j++) SampleIndex(w1 + j, items);
+            for (int j = 0; j < window; j++) SampleIndex(w2 + j, items);
+            for (int j = 0; j < window; j++) SampleIndex(w3 + j, items);
+        }
+
+        int stride = n > 1920 ? (n / 1920) | 1 : 1;
+        for (int i = 0; i < n && distinctLong < 2048; i += stride)
+            SampleIndex(i, items);
+
         return distinctLong < 16 || trueCollisions * 20 <= distinctLong;
     }
 
