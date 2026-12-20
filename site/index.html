@@ -10,8 +10,8 @@
   <meta property="og:type" content="website">
   <title>Tedd.WildcardMatch — wildcard matching for .NET</title>
   <link rel="icon" href="assets/wildcard-icon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="styles.css?v=2.7.1">
-  <script src="app.js?v=2.7.1" defer></script>
+  <link rel="stylesheet" href="styles.css?v=2.8.0">
+  <script src="app.js?v=2.8.0" defer></script>
   <noscript><style>.panel-tabs,.panel-graph{display:none}[data-tab-panel="table"]{display:block!important}</style></noscript>
   <link rel="stylesheet" href="https://tedd.no/shared/project.css">
   <script src="https://tedd.no/shared/project.js"></script>
@@ -20,7 +20,7 @@
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header">
     <a class="brand" href="#top" aria-label="Tedd.WildcardMatch home"><img src="assets/wildcard-icon.svg" width="34" height="34" alt=""><span>TEDD<span class="brand-slash">/</span>WILDCARDMATCH</span></a>
-    <nav aria-label="Primary navigation"><a href="#model">Choose an API</a><a href="#patterns">Patterns</a><a href="#examples">Examples</a><a href="#benchmarks">Benchmarks</a><a class="nav-cta" href="https://github.com/tedd/Tedd.WildcardMatch">Source ↗</a></nav>
+    <nav aria-label="Primary navigation"><a href="#model">Choose an API</a><a href="#patterns">Patterns</a><a href="#examples">Examples</a><a href="#benchmarks">Benchmarks</a><a href="#wildcardset-benchmarks">WildcardSet 1M+</a><a class="nav-cta" href="https://github.com/tedd/Tedd.WildcardMatch">Source ↗</a></nav>
   </header>
   <main id="main">
     <section class="hero" id="top">
@@ -74,7 +74,7 @@
       <div class="api-detail-grid">
         <article class="api-detail"><span class="step">01 / Convenient</span><h3>Extension or static call</h3><p><code>text.IsWildcardMatch(pattern)</code> and <code>WildcardMatch.IsMatch(text, pattern)</code> match strings, char spans, and UTF-8/byte spans directly without Regex translation.</p></article>
         <article class="api-detail"><span class="step">02 / 1 pattern × many inputs</span><h3>Reusable <code>WildcardMatch</code></h3><p><code>new WildcardMatch(pattern)</code> compiles SIMD/SWAR plans once and reuses them across strings, char spans, and byte spans. <code>WildcardRegex</code> generates the equivalent Regex lazily.</p></article>
-        <article class="api-detail"><span class="step">03 / Many patterns × 1 input</span><h3>Batch-compiled <code>WildcardSet</code></h3><p>Stream up to millions of UTF-8 or string patterns into <code>WildcardSetBuilder</code> and <code>Compile()</code> into a zero-GC <code>byte[]</code> slab arena with cache-line-aligned <code>Bucket64</code> hashing (SSE4.2 CRC32 + L2 Bloom), forward/reversed ART radix trees, and rarest-anchor prefiltering.</p></article>
+        <article class="api-detail"><span class="step">03 / Many patterns × 1 input</span><h3>Batch-compiled <code>WildcardSet</code></h3><p>Stream millions of UTF-8 or string patterns into <code>WildcardSetBuilder</code> and <code>Compile()</code> into a zero-GC <code>byte[]</code> slab arena (up to 256 MiB/slab) with unified <code>Bucket64</code> exact + delimited-suffix hashing (SSE4.2 CRC32, SIMD delimiter masks, parallel subsumption pruning), forward/reversed ART radix trees, and quadgram rarest-anchor prefiltering.</p></article>
         <article class="api-detail"><span class="step">04 / Regex execution</span><h3>Compiled Regex instance</h3><p><code>new WildcardMatchRegex(pattern, WildcardOptions.Compiled)</code> compiles Regex execution. The direct engine accepts this flag without additional compilation.</p></article>
       </div>
       <p class="model-note">Options: <code>IgnoreCase</code>, <code>CultureInvariant</code>, <code>Singleline</code>, <code>Compiled</code>, and <code>RightToLeft</code>. Combine flags with <code>|</code>.</p>
@@ -136,7 +136,7 @@ WildcardSet set = builder.Compile(); // packs into zero-GC byte[] slabs
 bool hit = set.IsMatch("cdn.ADS.tracker.com"u8); // true
 bool found = set.TryMatch("exact.bad.net", out int patternId);</code></pre></div>
       </div>
-      <p class="model-note">Static span calls borrow both slices without materializing strings. Reusable <code>WildcardMatch</code> instances borrow each input and own a copy of the pattern. <code>WildcardSet</code> / <code>WildcardSet&lt;TValue&gt;</code> compiles patterns into a chunked <code>byte[]</code> slab arena (4-byte-aligned 32-bit addresses up to 16 GiB) with cache-line-aligned <code>Bucket64</code> exact hashing (SWAR tag probing, SSE4.2 CRC32, L2 Bloom), BFS-packed forward/reversed Adaptive Radix Trees, and statistical rarest-anchor prefiltering. Supports <code>IsMatch</code>, fast unordered <code>TryMatch</code> / <code>TryMatchBatch</code> / <code>TryMatchBatchParallel</code>, and zero-allocation <code>MatchAll</code> (span or <code>ref struct</code> visitor) and <code>EnumerateMatches</code> (.NET 10+).</p>
+      <p class="model-note">Static span calls borrow both slices without materializing strings. Reusable <code>WildcardMatch</code> instances borrow each input and own a copy of the pattern. <code>WildcardSet</code> / <code>WildcardSet&lt;TValue&gt;</code> compiles patterns into a chunked <code>byte[]</code> slab arena (4-byte-aligned 32-bit addresses up to 16 GiB, dynamically scaling up to 256 MiB slabs) with unified cache-line-aligned <code>Bucket64</code> exact + delimited-suffix hashing (SWAR tag probing, SSE4.2 CRC32, blocked Bloom, SIMD delimiter masks, parallel subsumption pruning), BFS-packed forward/reversed Adaptive Radix Trees, and 256 KiB quadgram rarest-anchor prefiltering with inline <code>Anchor8</code> and zero-backtrack <code>*literal*</code> matching. Supports <code>IsMatch</code>, fast unordered <code>TryMatch</code> / <code>TryMatchBatch</code> / <code>TryMatchBatchParallel</code> (up to 101.5M lookups/s on 1.08M domains), and zero-allocation <code>MatchAll</code> (span or <code>ref struct</code> visitor) and <code>EnumerateMatches</code> (.NET 10+).</p>
       <div class="source-note"><div><strong>Bound execution for untrusted patterns.</strong><p>The default timeout is infinite. Instance constructors accept a <code>TimeSpan</code>; a timeout raises <code>RegexMatchTimeoutException</code>.</p></div><a href="https://github.com/tedd/Tedd.WildcardMatch/tree/main/src/Tedd.WildcardMatch">API source ↗</a></div>
     </section>
     <section class="section-shell benchmark-section" id="benchmarks">
@@ -294,6 +294,88 @@ bool found = set.TryMatch("exact.bad.net", out int patternId);</code></pre></div
 <p class="benchmark-method" id="benchmark-method">Measured 2026-12-17 &#183; AMD Ryzen 9 5950X &#183; .NET 10.0.16 (10.0.16, 10.0.1626.57010) &#183; BenchmarkDotNet 0.15.8. Three launches, three warmups, ten 100 ms measured iterations, CPU 30 affinity, tiering disabled. Error is the 99.9% confidence-interval half-width over retained iteration measurements. Managed UTF-16 and native NUL-free ASCII buffers, encoding and reusable patterns are prepared before timing. Native allocation is not measured by managed B/match. Results depend on corpus and API lifetime and do not establish a universal ranking. The measured source snapshot has package metadata 2.4.0; release 2.4.0 contains the same matcher source. Library source: <a href="https://github.com/tedd/Tedd.WildcardMatch/commit/a0f16d4954cf8a0a2f6f0033131024745e7ff5c0">a0f16d4</a>.</p>
 <!-- BENCHMARK_METHOD_END -->
       <div class="evidence-links"><a href="assets/package-comparison.json">All measurements, samples and source pins (JSON)</a><a href="assets/matching-report.md">Managed matching</a><a href="assets/nativematching-report.md">Native batching</a><a href="assets/interop-report.md">Per-input interop</a><a href="assets/interopcontrol-report.md">Transition controls</a><a href="assets/construction-report.md">Construction</a><a href="assets/validation.json">Managed correctness</a><a href="assets/native-validation.json">Native correctness</a><a href="https://github.com/tedd/Tedd.WildcardMatch/tree/f3340d5a58d5d253c2ba331b0782b7ef7d096d8c/Research/2026-10-15%20interop-optimization">Raw reports, confirmation and earlier-build references ↗</a><a href="https://github.com/tedd/Tedd.WildcardMatch/tree/main/src/Tedd.WildcardMatch.Benchmark">Benchmark source ↗</a></div>
+    </section>
+    <section class="section-shell benchmark-section" id="wildcardset-benchmarks">
+      <div class="section-intro"><div><p class="eyebrow">WildcardSet · 1M–2.16M real blocklists</p><h2>L3-cache speed.<br>At million-pattern scale.</h2></div><p>Measured against 31 active real-world DNS blocklists (<strong>1,394,486</strong> raw / <strong>1,079,387</strong> unique domains, 22.6% duplicates, 47.9% subdomain hierarchy, avg 21.8 chars) on .NET 10.0.16 x64 with zero managed allocation per lookup.</p></div>
+      <p class="model-note"><strong>Comparison to Zen 2 / Zen 3 L3 cache latency:</strong> On AMD Zen 2 (~10–12 ns / ~40-cycle L3 hit across 16 MiB CCX slices) and Zen 3 (~12 ns L3 hit across 32 MiB CCD slices, AMD Ryzen 9 5950X), a single L3 round-trip costs ~12 ns. Across <strong>1,079,387</strong> domains, v2.8.0 achieves <strong>12.85 ns/lookup</strong> (77.8M/s single-threaded <code>TryMatchBatch</code>, 11.25 ns min) and <strong>9.85 ns/lookup</strong> (101.5M/s <code>TryMatchBatchParallel</code>) — right at a single Zen 2/3 L3 cache hit. On 1.08M–2.16M <code>*.domain</code> sets, parallel subsumption pruning trims the 47.9% nested subdomains from the hot table (48 MiB → ~22 MiB: 8 MiB buckets + 1 MiB Bloom), fitting hot hits inside L3 while keeping <code>MatchAll</code> 100% exact.</p>
+      <div class="chart-grid" style="margin-top:1.5rem">
+        <div class="benchmark-chart">
+          <figure class="bar-chart package-chart">
+            <figcaption><span>WildcardSet v2.8.0 vs v2.7.0</span><strong>Throughput at 1M–2.16M patterns</strong><small>Millions of lookups/s (higher is better) · 0 B managed alloc/lookup</small></figcaption>
+            <div>
+              <div class="bar-row comparison-ours"><span>Exact 1.08M · Parallel (16C)</span><div class="bar-track"><i class="bar ours" style="width:100.00%"></i></div><b>101.5</b></div>
+              <div class="bar-row comparison-ours"><span>Suffix 1.08M · Parallel (16C)</span><div class="bar-track"><i class="bar ours" style="width:92.91%"></i></div><b>94.3</b></div>
+              <div class="bar-row comparison-ours"><span>Dual 2.16M · Parallel (16C)</span><div class="bar-track"><i class="bar ours" style="width:84.63%"></i></div><b>85.9</b></div>
+              <div class="bar-row comparison-ours"><span>Exact 1.08M · Batch UTF-8 (v2.8)</span><div class="bar-track"><i class="bar ours" style="width:76.65%"></i></div><b>77.8</b></div>
+              <div class="bar-row"><span>Exact 1.08M · Batch UTF-8 (v2.7)</span><div class="bar-track"><i class="bar other" style="width:30.34%"></i></div><b>30.8</b></div>
+              <div class="bar-row comparison-ours"><span>Suffix 1.08M · Batch UTF-8 (v2.8)</span><div class="bar-track"><i class="bar ours" style="width:23.45%"></i></div><b>23.8</b></div>
+              <div class="bar-row"><span>Suffix 1.08M · Batch UTF-8 (v2.7)</span><div class="bar-track"><i class="bar other" style="width:7.49%"></i></div><b>7.6</b></div>
+              <div class="bar-row comparison-ours"><span>Dual 2.16M · Batch UTF-8 (v2.8)</span><div class="bar-track"><i class="bar ours" style="width:19.31%"></i></div><b>19.6</b></div>
+              <div class="bar-row"><span>Dual 2.16M · Batch UTF-8 (v2.7)</span><div class="bar-track"><i class="bar other" style="width:6.60%"></i></div><b>6.7</b></div>
+            </div>
+          </figure>
+          <p class="chart-summary">Batch throughput gains in v2.8.0: <strong>2.53×</strong> on 1.08M exact, <strong>3.12×</strong> on 1.08M <code>*.domain</code> suffix, and <strong>2.90×</strong> on 2.16M dual sets.</p>
+        </div>
+        <div class="benchmark-chart">
+          <figure class="bar-chart package-chart">
+            <figcaption><span>Hardware reference</span><strong>Latency vs Zen 2/3 L3 cache hit</strong><small>Nanoseconds per lookup (lower is better) · 1.08M–2.16M patterns</small></figcaption>
+            <div>
+              <div class="bar-row comparison-ours"><span>Exact 1.08M · Parallel (16C)</span><div class="bar-track"><i class="bar ours" style="width:17.55%"></i></div><b>9.85 ns</b></div>
+              <div class="bar-row"><span>Zen 2 / Zen 3 L3 cache hit (ref)</span><div class="bar-track"><i class="bar nts" style="width:21.39%"></i></div><b>~12.0 ns</b></div>
+              <div class="bar-row comparison-ours"><span>Exact 1.08M · Batch UTF-8</span><div class="bar-track"><i class="bar ours" style="width:22.90%"></i></div><b>12.85 ns</b></div>
+              <div class="bar-row comparison-ours"><span>Exact 1.08M · Single miss</span><div class="bar-track"><i class="bar ours" style="width:32.17%"></i></div><b>18.05 ns</b></div>
+              <div class="bar-row comparison-ours"><span>Exact 1.08M · Mixed 10% hit</span><div class="bar-track"><i class="bar ours" style="width:47.96%"></i></div><b>26.91 ns</b></div>
+              <div class="bar-row comparison-ours"><span>Suffix 1.08M · Single miss</span><div class="bar-track"><i class="bar ours" style="width:72.61%"></i></div><b>40.74 ns</b></div>
+              <div class="bar-row comparison-ours"><span>Dual 2.16M · Single miss</span><div class="bar-track"><i class="bar ours" style="width:81.50%"></i></div><b>45.73 ns</b></div>
+              <div class="bar-row comparison-ours"><span>Dual 2.16M · UTF-16 mixed 10%</span><div class="bar-track"><i class="bar ours" style="width:100.00%"></i></div><b>56.11 ns</b></div>
+            </div>
+          </figure>
+          <p class="chart-summary">Single-threaded batch lookup on 1.08M domains (<strong>12.85 ns</strong>, min 11.25 ns) operates at ~<strong>1×</strong> Zen 2/3 L3 cache latency (~12 ns).</p>
+        </div>
+      </div>
+      <div class="results-panel">
+        <div class="results-heading">
+          <div class="results-heading-copy">
+            <h3>WildcardSet 1M–2.16M real DNS blocklist results</h3>
+            <p>DotNetLab calibrated steady-state measurements · v2.7.0 baseline vs v2.8.0 · 0 B managed alloc/lookup</p>
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <caption>WildcardSet v2.7.0 vs v2.8.0 latency and throughput on 31 real DNS blocklists</caption>
+            <thead>
+              <tr>
+                <th scope="col">Workload</th>
+                <th scope="col">Patterns</th>
+                <th scope="col">v2.7.0 median</th>
+                <th scope="col">v2.8.0 median (min)</th>
+                <th scope="col">Throughput</th>
+                <th scope="col">Speedup</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="comparison-ours"><th scope="row">Exact · <code>TryMatchBatch</code> UTF-8 (4096)</th><td>1,079,387</td><td>32.47 ns</td><td class="best">12.85 ns (11.25 ns)</td><td class="best">77.8M/s</td><td class="best">2.53×</td></tr>
+              <tr class="comparison-ours"><th scope="row">Exact · <code>TryMatchBatchParallel</code> UTF-8 (64k, 16C)</th><td>1,079,387</td><td>—</td><td class="best">9.85 ns (8.73 ns)</td><td class="best">101.5M/s</td><td>—</td></tr>
+              <tr><th scope="row">Exact · UTF-8 miss (single)</th><td>1,079,387</td><td>18.37 ns</td><td>18.05 ns (11.64 ns)</td><td>55.4M/s</td><td>1.02×</td></tr>
+              <tr><th scope="row">Exact · UTF-8 mixed 10% hit (single)</th><td>1,079,387</td><td>31.75 ns</td><td class="best">26.91 ns (20.52 ns)</td><td>37.2M/s</td><td class="best">1.18×</td></tr>
+              <tr class="table-divider"><th scope="row">Suffix <code>*.domain</code> · UTF-8 miss</th><td>1,079,387</td><td>109.95 ns</td><td class="best">40.74 ns (25.96 ns)</td><td>24.5M/s</td><td class="best">2.70×</td></tr>
+              <tr><th scope="row">Suffix <code>*.domain</code> · UTF-8 hit</th><td>1,079,387</td><td>361.62 ns</td><td class="best">206.11 ns (138.15 ns)</td><td>4.9M/s</td><td class="best">1.75×</td></tr>
+              <tr><th scope="row">Suffix <code>*.domain</code> · UTF-16 mixed 10%</th><td>1,079,387</td><td>148.40 ns</td><td class="best">48.20 ns (37.35 ns)</td><td>20.7M/s</td><td class="best">3.08×</td></tr>
+              <tr class="comparison-ours"><th scope="row">Suffix <code>*.domain</code> · <code>TryMatchBatch</code> UTF-8 (4096)</th><td>1,079,387</td><td>131.34 ns</td><td class="best">42.06 ns (29.14 ns)</td><td>23.8M/s</td><td class="best">3.12×</td></tr>
+              <tr class="comparison-ours"><th scope="row">Suffix <code>*.domain</code> · <code>TryMatchBatchParallel</code> (64k, 16C)</th><td>1,079,387</td><td>—</td><td class="best">10.60 ns (9.99 ns)</td><td class="best">94.3M/s</td><td>—</td></tr>
+              <tr class="table-divider"><th scope="row">Dual <code>dom</code> + <code>*.dom</code> · UTF-8 miss</th><td>2,158,774</td><td>162.36 ns</td><td class="best">45.73 ns (34.41 ns)</td><td>21.9M/s</td><td class="best">3.55×</td></tr>
+              <tr><th scope="row">Dual <code>dom</code> + <code>*.dom</code> · UTF-8 hit</th><td>2,158,774</td><td>390.64 ns</td><td class="best">174.46 ns (140.76 ns)</td><td>5.7M/s</td><td class="best">2.24×</td></tr>
+              <tr><th scope="row">Dual <code>dom</code> + <code>*.dom</code> · UTF-16 mixed 10%</th><td>2,158,774</td><td>187.95 ns</td><td class="best">56.11 ns (51.65 ns)</td><td>17.8M/s</td><td class="best">3.35×</td></tr>
+              <tr class="comparison-ours"><th scope="row">Dual <code>dom</code> + <code>*.dom</code> · <code>TryMatchBatch</code> UTF-8 (4096)</th><td>2,158,774</td><td>148.32 ns</td><td class="best">51.10 ns (43.58 ns)</td><td>19.6M/s</td><td class="best">2.90×</td></tr>
+              <tr class="comparison-ours"><th scope="row">Dual <code>dom</code> + <code>*.dom</code> · <code>TryMatchBatchParallel</code> (64k, 16C)</th><td>2,158,774</td><td>—</td><td class="best">11.63 ns (10.54 ns)</td><td class="best">85.9M/s</td><td>—</td></tr>
+              <tr class="table-divider"><th scope="row">Mixed 70/20/5/5 (exact / <code>*.d</code> / <code>d*</code> / <code>*s*</code>)</th><td>1,079,387</td><td>1,311.41 ns</td><td class="best">450.82 ns (333.61 ns)</td><td>2.2M/s</td><td class="best">2.91×</td></tr>
+              <tr class="table-divider"><th scope="row">Compile · Suffix <code>*.domain</code> (<code>CreateDelimited</code>)</th><td>1,079,387</td><td>239.02 ms</td><td class="best">133.70 ms (105.07 ms)</td><td>—</td><td class="best">1.79×</td></tr>
+              <tr><th scope="row">Compile · Dual <code>dom</code> + <code>*.dom</code> (<code>CreateDelimited</code>)</th><td>2,158,774</td><td>347.76 ms</td><td class="best">235.60 ms (192.54 ms)</td><td>—</td><td class="best">1.48×</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <p class="benchmark-method">Measured 2026-12-20 · AMD Ryzen 9 5950X (Zen 3, 16C/32T, 32 MiB L3/CCD, ~12 ns L3 hit; comparable to Zen 2 ~10–12 ns L3) · .NET 10.0.16 x64 · <code>WildcardOptions.IgnoreCase | CultureInvariant</code> · 65,536-query ring buffers (4,096-query single-threaded batches; 65,536-query 16-core parallel batches). Benchmark source: <a href="https://github.com/tedd/Tedd.WildcardMatch/blob/main/src/Tedd.WildcardMatch.Benchmark/WildcardSetBlocklistBenchmarks.cs">WildcardSetBlocklistBenchmarks.cs ↗</a>.</p>
     </section>
   </main>
   <footer><p>Tedd.WildcardMatch · Tedd Hansen · Apache-2.0</p><div><a href="https://www.nuget.org/packages/Tedd.WildcardMatch">NuGet ↗</a><a href="https://github.com/tedd/Tedd.WildcardMatch">GitHub ↗</a><a href="https://github.com/tedd/Tedd.WildcardMatch/blob/main/LICENSE">License ↗</a><a href="https://tedd.github.io/Tedd.RTree/">Tedd.RTree ↗</a></div></footer>

@@ -6,16 +6,16 @@
 
 Single-pattern matching (WildcardMatch): Direct iterative engine with SIMD (AVX2/SSE2/Vector128/Vector256) hardware intrinsics and SWAR fast paths across string, ReadOnlySpan&lt;char&gt;, and ReadOnlySpan&lt;byte&gt; (UTF-8, ASCII, UTF-16/Unicode), plus a Regex-backed option (WildcardMatchRegex).
 
-Multi-pattern matching (WildcardSet / WildcardSet&lt;TValue&gt;): Precompile thousands to millions of wildcards (DNS blocklists, URL/path filters, routing tables) via streaming UTF-8 ingestion into an immutable, thread-safe, zero-GC chunked byte[] SlabArena partitioned by pattern shape:
-- Exact literals: 64-byte cache-line-aligned Bucket64 hash index with SWAR tag probing, hardware SSE4.2 CRC32 adaptive partial-key hashing, L2-resident blocked Bloom filter, 64-bit length-bitmask rejection, zero-copy UTF-16 ASCII fast path, and Sse.Prefetch0 batch lookup (~5-16 ns/lookup at 100k entries).
-- Prefix (prefix*) and suffix (*suffix) wildcards: Forward and reversed BFS-packed compressed Adaptive Radix Trees (ART: Node0/Node4/Node16/Node48/Node256) with zero-allocation backward scanning.
-- Prefix+suffix and general wildcards (*foo*bar*, host-???.net): Compile-time n-gram frequency analysis routing prefix*suffix to the rarer radix side, plus 4-byte quadgram rarest-anchor prefiltering (L1 occupancy bitset and open-addressed table) with 2-byte/1-byte fallbacks.
+Multi-pattern matching (WildcardSet / WildcardSet&lt;TValue&gt;): Precompile thousands to millions of wildcards (DNS blocklists, URL/path filters, routing tables) via streaming UTF-8 ingestion into an immutable, thread-safe, zero-GC chunked byte[] SlabArena (dynamically scaling up to 256 MiB slabs) partitioned by pattern shape:
+- Exact literals and delimiter-anchored suffixes (*.domain, */path): 64-byte cache-line-aligned Bucket64 hash index built in 16 lock-free parallel partitions with key deduplication, SWAR tag probing, hardware SSE4.2 CRC32 adaptive partial-key hashing, blocked Bloom filter, SIMD delimiter-mask extraction, MLP=2 overlapped Bloom probing, parallel subsumption pruning (halving hot memory into L3 with 100% MatchAll parity), zero-copy UTF-16 ASCII fast path, and 3-stage Bloom-gated Sse.Prefetch0 batch lookup (12.85 ns/lookup single-threaded batch, 9.85 ns/lookup 16-core parallel = 101.5M/s at 1.08M domains).
+- Prefix (prefix*) and general suffix (*suffix) wildcards: Forward and reversed BFS-packed compressed Adaptive Radix Trees (ART: Node0/Node4/Node16/Node48/Node256) with zero-allocation backward scanning.
+- Prefix+suffix and general wildcards (*foo*bar*, host-???.net): Compile-time n-gram frequency analysis routing prefix*suffix to the rarer radix side, plus 256 KiB L2 quadgram rarest-anchor prefiltering with 16-byte QuadPosting (inline Anchor8 + zero-backtrack *literal* fast path) and 2-byte/1-byte fallbacks.
 
 Website &amp; benchmarks: https://tedd.no/Tedd.WildcardMatch/
 GitHub: https://github.com/tedd/Tedd.WildcardMatch</Description>
 		<PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
 		<PackageTags>wildcard;matching;pattern;star;questionmark;span;utf8;simd;radix-tree;wildcardset;multi-pattern;performance</PackageTags>
-		<Version>2.7.0</Version>
+		<Version>2.8.0</Version>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 		<PackageProjectUrl>https://tedd.no/Tedd.WildcardMatch/</PackageProjectUrl>
 		<RepositoryUrl>https://github.com/tedd/Tedd.WildcardMatch.git</RepositoryUrl>
